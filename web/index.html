@@ -255,6 +255,10 @@ ul.how b { color: var(--text); font-weight: 600; }
           <input type="number" id="i-port" min="1024" max="65535"></div>
         <div><label>When the connection is closed in the headset</label>
           <label class="check"><input type="checkbox" id="c-leave"> Leave teleoperation mode automatically</label></div>
+        <div><label for="i-body">Body tracking (applies the next time you go live)</label>
+          <select id="i-body"><option value="trackers">Motion trackers: whole upper body follows</option>
+            <option value="arms_only">Arms only: no trackers needed</option></select>
+          <div id="body-info" style="color:var(--text-muted);padding-top:6px"></div></div>
         <div><label for="i-freeze">Keep one arm still (applies the next time you go live)</label>
           <select id="i-freeze"><option value="none">No, both arms follow</option>
             <option value="left">Left arm stays still</option><option value="right">Right arm stays still</option></select></div>
@@ -375,6 +379,7 @@ function render(s) {
                 no_heading: "The body tracking data makes no sense (shoulders and hips on one spot). Recalibrate the motion trackers.",
                 no_body: "The headset sends no body tracking data. Switch on and calibrate the motion trackers.",
                 no_head: "The headset position is missing from the stream.",
+                no_controllers: "Arms-only mode needs the headset and both controllers. Pick up both controllers and wake them with a button press.",
                 jump: "The tracked pose jumped. Hold still for a moment; it recovers by itself.",
                 bad_source: "Another device is sending to the robot. Only the first headset is accepted.",
                 nonfinite: "The headset sends invalid numbers. Restart teleop in the headset." };
@@ -485,6 +490,11 @@ function renderReady(s) {
   const newest = d.history.find(h => h.state === "stored");
   if (newest && seenStored !== null && seenStored !== newest.id) toast("Episode from " + new Date(newest.start_unix * 1000).toLocaleTimeString() + " is stored on the server.");
   seenStored = newest ? newest.id : "";
+  // arms only
+  const arms = s.settings.teleop.body === "arms_only", inc = s.ta && s.ta.incremental_mode_active;
+  $("body-info").textContent = !arms ? "" : "The robot is told the body stands still; only the arms follow, from the controllers. "
+    + "Stand facing the way the robot should treat as forward, press X + Y + A + B, then press X once to switch the robot to incremental mode: an arm then moves only while its grip is held firmly."
+    + (s.ta && "incremental_mode_active" in s.ta ? " Robot reports incremental mode: " + (inc ? "ON." : "OFF, press X.") : "");
   // head
   const cur = s.ta && s.ta.head_control_mode;
   $("head-info").textContent = (s.head.wanted ? "Chosen in the headset app: " + headNames[s.head.wanted] + "." : "Not chosen in the headset app yet (robot default: follows the operator).")
@@ -524,7 +534,7 @@ function fillSettings(s) {
   const d = s.data_collection;
   $("i-sender").value = s.bridge.sender_ip; $("i-port").value = s.bridge.port;
   $("c-leave").checked = s.session.leave_teleop_on_disconnect;
-  $("i-freeze").value = s.teleop.freeze_arm; $("c-ready").checked = d.require_ready;
+  $("i-freeze").value = s.teleop.freeze_arm; $("c-ready").checked = d.require_ready; $("i-body").value = s.teleop.body;
 
   $("i-task").value = d.task; $("i-operator").value = d.operator; $("i-server").value = d.server_url;
   $("i-token").value = d.server_token; $("i-spool").value = d.max_spool_gb; $("i-minfree").value = d.min_free_gb;
@@ -590,7 +600,7 @@ $("f-settings").onsubmit = async ev => {
   const body = {
     bridge: { sender_ip: $("i-sender").value.trim(), port: Number($("i-port").value) },
     session: { leave_teleop_on_disconnect: $("c-leave").checked },
-    teleop: { freeze_arm: $("i-freeze").value },
+    teleop: { freeze_arm: $("i-freeze").value, body: $("i-body").value },
     data_collection: {
       task: $("i-task").value.trim(), operator: $("i-operator").value.trim(), server_url: $("i-server").value.trim(),
       enabled: $("c-dc-on").checked, require_ready: $("c-ready").checked, server_token: $("i-token").value,

@@ -176,6 +176,9 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--discovery-port", type=int, default=discovery.DEFAULT_DISCOVERY_PORT,
                     help="UDP port of the discovery responder (default %(default)s)")
     ap.add_argument("--allow-no-body", action="store_true", help="accept frames without body tracking")
+    ap.add_argument("--arms-only", action="store_true",
+                    help="no body trackers: use head and controllers only and send a fixed standing "
+                         "skeleton for the rest of the body (for the robot's incremental mode)")
     ap.add_argument("--freeze-arm", choices=["none", "left", "right"], default="none",
                     help="with --robot-input: pass this arm's grip on as released, so the robot does not move it")
     ap.add_argument("--allow-synthetic", action="store_true",
@@ -204,7 +207,8 @@ def main(argv=None) -> int:
                     require_body=not a.allow_no_body,
                     allow_synthetic=(not live) or a.allow_synthetic)
     cfg = load_config(a.config)
-    core = BridgeCore(cfg, limits, sender_ip=a.sender_ip, log=log, robot_frame=True, freeze_arm=a.freeze_arm)
+    core = BridgeCore(cfg, limits, sender_ip=a.sender_ip, log=log, robot_frame=True, freeze_arm=a.freeze_arm,
+                      arms_only_mode=a.arms_only)
 
     stop = {"flag": False, "sig": None}
 
@@ -254,7 +258,7 @@ def main(argv=None) -> int:
     def write_status(now_s, rates):
         if not a.status_file:
             return
-        snap = {"t": time.time(), "mode": mode_name.lower(), "state": "active" if core.active else "stopped",
+        snap = {"t": time.time(), "arms_only": bool(a.arms_only), "mode": mode_name.lower(), "state": "active" if core.active else "stopped",
                 "sender": core.sender_ip, "listen_port": a.port, "sent": publisher.count,
                 "send_errors": getattr(publisher, "errors", 0), "watchdog_trips": core.stats["watchdog_trips"],
                 "last_reject": core.last_reason, "config_status": cfg.get("status", "?")}

@@ -11,7 +11,7 @@ from collections import Counter
 from dataclasses import dataclass
 from typing import List, Optional, Tuple
 
-from robot import a3_proto
+from robot import a3_proto, arms_only
 from teleop_common import wire
 from teleop_common.transform import FrameTransform, q_mul, q_norm, q_rotate
 
@@ -49,7 +49,8 @@ class BridgeCore:
     """Feed datagrams with :meth:`handle`, call :meth:`tick` regularly for the watchdog."""
 
     def __init__(self, config: dict, limits: Optional[Limits] = None, sender_ip: Optional[str] = None,
-                 wall_clock_ns=time.time_ns, log=None, robot_frame: bool = False, freeze_arm: str = "none"):
+                 wall_clock_ns=time.time_ns, log=None, robot_frame: bool = False, freeze_arm: str = "none",
+                 arms_only_mode: bool = False):
         if freeze_arm not in ("none", "left", "right"):
             raise ValueError("freeze_arm must be none, left or right")
         # A frozen arm's grip is passed on as released, whatever the operator does.  This only
@@ -92,6 +93,13 @@ class BridgeCore:
         self.origin_mode = o.get("origin", "fixed")
         if self.origin_mode not in ("fixed", "first_head", "body"):
             raise ValueError("origin must be 'fixed', 'first_head' or 'body'")
+        # Arms-only: no body tracking is used.  The reference is the headset itself (where it is
+        # and which way it faces, taken at stream start and at X+Y+A+B), and the 24 body joints
+        # are made from a fixed standing skeleton plus the controllers.  See robot/arms_only.py.
+        self.arms_only = arms_only.ArmsOnlyBody() if arms_only_mode else None
+        if self.arms_only is not None:
+            self.origin_mode = "arms"
+        self._head_ref_q = (0.0, 0.0, 0.0, 1.0)
         self._origin: Optional[Tuple[float, float, float]] = None
         self._yaw_q = (0.0, 0.0, 0.0, 1.0)       # rotation that turns the operator's heading to +x
         self._combo_was_down = False
@@ -170,7 +178,11 @@ class BridgeCore:
             self.stats["synthetic"] += 1
             if not self.limits.allow_synthetic:
                 return self._reject("synthetic")
-        if f.body is None and self.limits.require_body:
+        if self.arms_only is not None:
+            if not (f.flags & wire.FLAG_HEAD and f.flags & wire.FLAG_LEFT and f.flags & wire.FLAG_RIGHT):
+                return self._reject("no_controllers")
+            f.body = None                       # whatever the headset sends as a body is not used
+        elif f.body is None and self.limits.require_body:
             return self._reject("no_body")
         if self.robot_frame and not f.flags & wire.FLAG_HEAD:
             return self._reject("no_head")
@@ -237,6 +249,25 @@ class BridgeCore:
                 self._log("reference set to the operator's body (%s): heading %.0f deg"
                           % ("X+Y+A+B" if pressed else "stream start", math.degrees(yaw)))
             ox, oy, oz = self._origin
+        elif self.origin_mode == "arms":
+            combo = f.left.key_one and f.left.key_two and f.right.key_one and f.right.key_two
+            grips_free = f.left.grip < 0.1 and f.right.grip < 0.1
+            pressed = bool(combo) and not self._combo_was_down and grips_free
+            self._combo_was_down = bool(combo)
+            if stale_stream or self._origin is None or pressed:
+                hp, hq = self.transform.pose(f.head)
+                yaw = arms_only.heading_of(hq)
+                if yaw is None:
+                    return self._reject("no_heading")
+                self._yaw_q = (0.0, 0.0, math.sin(-yaw / 2.0), math.cos(-yaw / 2.0))
+                self._origin = hp
+                self._head_ref_q = q_mul(self._yaw_q, hq)
+                self._baseline = None
+                reanchored = True
+                self.stats["reanchors"] += 1
+                self._log("reference set to the headset (%s): heading %.0f deg"
+                          % ("X+Y+A+B" if pressed else "stream start", math.degrees(yaw)))
+            ox, oy, oz = self._origin
         elif self.origin_mode == "first_head":
             if stale_stream or self._origin is None:
                 if not f.flags & wire.FLAG_HEAD:
@@ -246,7 +277,7 @@ class BridgeCore:
         else:
             ox = oy = oz = 0.0
 
-        yaw_q = self._yaw_q if self.origin_mode == "body" else None
+        yaw_q = self._yaw_q if self.origin_mode in ("body", "arms") else None
 
         def tf(pose):
             p, q = self.transform.pose(pose)
@@ -260,6 +291,12 @@ class BridgeCore:
         if f.body is not None:
             for code, pose in enumerate(f.body):
                 p, q = tf(pose)
+                positions.append(p)
+                body_joints.append(a3_proto.Joint(code=code, pos=p, quat=q))
+        if self.arms_only is not None:
+            lp, rp, (_, hq) = tf(f.left_pose)[0], tf(f.right_pose)[0], tf(f.head)
+            turn = arms_only.head_turn_since(hq, self._head_ref_q)
+            for code, (p, q) in enumerate(self.arms_only.joints(lp, rp, turn)):
                 positions.append(p)
                 body_joints.append(a3_proto.Joint(code=code, pos=p, quat=q))
         lim = self.limits.max_abs_position_m

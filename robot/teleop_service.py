@@ -60,7 +60,9 @@ DEFAULT_SETTINGS = {
     # What the robot does when the operator closes the connection in the headset.
     "session": {"leave_teleop_on_disconnect": True},
     # none | left | right: that arm does not follow the operator (its grip is passed on as released).
-    "teleop": {"freeze_arm": "none"},
+    # body: "trackers" = body tracking with motion trackers; "arms_only" = head and controllers
+    # only, the rest of the body is sent as standing still (for the robot's incremental mode).
+    "teleop": {"freeze_arm": "none", "body": "trackers"},
     "data_collection": {
         "enabled": False,
         "require_ready": True,               # refuse to start recording unless every check passes
@@ -131,6 +133,8 @@ def validate_settings(s):
         raise ValueError("free space to keep must be 1..500 GB")
     if s["teleop"]["freeze_arm"] not in ("none", "left", "right"):
         raise ValueError("freeze arm must be none, left or right")
+    if s["teleop"]["body"] not in ("trackers", "arms_only"):
+        raise ValueError("body must be trackers or arms_only")
     keys = [d["hotkeys"][k] for k in ("start", "stop", "discard")]
     for k in keys:
         if k and not HOTKEY_RE.match(k):
@@ -277,7 +281,14 @@ class Service:
             json.dump(s, fh, indent=2)
         os.replace(tmp, self.settings_path)
         with self.lock:
+            changed = s["teleop"]["body"] != self.settings["teleop"]["body"]
             self.settings = s
+        if changed and self.bridge_running() and self.bridge_mode == "test":
+            self._kill_bridge()                     # the test-mode link picks the new choice up at once
+            try:
+                self.start_bridge("test")
+            except (RuntimeError, OSError) as e:
+                log("could not restart the bridge: %s" % e)
         return s
 
     # ---- robot calls ----------------------------------------------------------------------
@@ -486,6 +497,8 @@ class Service:
             if mode == "live":
                 cmd += ["--robot-input", "--robot-input-host", self.a.robot_input_host,
                         "--robot-input-port", str(self.a.robot_input_port)]
+            if self.settings["teleop"]["body"] == "arms_only":
+                cmd += ["--arms-only"]
             if mode == "live" and self.settings["teleop"]["freeze_arm"] != "none":
                 cmd += ["--freeze-arm", self.settings["teleop"]["freeze_arm"]]
             cmd += self.a.bridge_arg
@@ -515,7 +528,7 @@ class Service:
             robot = dict(self.cache.get("robot", {}))
         ctx = {"robot": robot, "bridge_mode": self.bridge_mode if self.bridge_running() else None,
                "robot_teleop_program": dict(self.ta), "head_control_chosen_in_headset": HEAD_MODES.get(self.head_wanted),
-               "freeze_arm": self.settings["teleop"]["freeze_arm"]}
+               "freeze_arm": self.settings["teleop"]["freeze_arm"], "body_source": self.settings["teleop"]["body"]}
         try:
             with open(self.status_file) as fh:
                 ctx["link"] = json.load(fh)

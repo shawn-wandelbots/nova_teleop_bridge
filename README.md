@@ -129,7 +129,7 @@ flowchart TD
 - **Test mode is the default.** Going live needs an explicit switch (`--robot-input`) or the
   *Start live* button, which asks first.
 - **One headset only.** The first valid sender is locked in; others are ignored.
-- **Bad data is dropped**, never repaired: damaged packets, repeats, out-of-order packets,
+- **Bad data is dropped**, never repaired (the one deliberate exception is the *Arms only* option): damaged packets, repeats, out-of-order packets,
   impossible positions, sudden jumps.
 - **Silence means stop.** When the stream stops, the bridge sends nothing. It never repeats
   old data and never invents a "release" message. The robot notices the silence and pauses.
@@ -308,7 +308,36 @@ Arm, waist and neck values are in radians; the hand values are the hand motors' 
 | Return to start | Left controller: hold the menu button for one second | Asks the robot's teleop program to move back to its home pose |
 | Keep one arm still | Control page, Settings | The bridge passes that arm's grip on as released, so the robot does not move it. The finger trigger still works |
 
-The head choice, a return to start and a still arm are written into every episode.
+| Arms only | Control page, Settings | No motion trackers needed, see below |
+
+The head choice, a return to start, a still arm and the body source are written into every episode.
+
+### Arms only: teleoperating without motion trackers
+
+Normally the headset's body tracking supplies 24 body joints, and that needs the motion
+trackers on waist and ankles. With **Arms only** the bridge uses just the headset and the two
+controllers:
+
+```mermaid
+flowchart LR
+    H["Headset pose"] --> R["Reference<br/><i>where you stand, which way you face</i>"]
+    C["Two controllers"] --> A["Hands at the controllers,<br/>elbows estimated"]
+    S["Fixed standing skeleton<br/><i>config/arms_only_skeleton.json</i>"] --> B
+    R --> B["24 body joints<br/>for the robot"]
+    A --> B
+```
+
+- Torso and legs are sent as **standing still**. The robot is not told about leaning, bending
+  or stepping.
+- The hand joints sit exactly at the controllers. Elbows are an estimate, not a measurement.
+- It is meant for the robot's **incremental mode** (press **X** once after calibrating): an
+  arm then follows its controller only while that grip is held firmly, and the estimated
+  elbows are not used for the arm targets.
+- The reference is the headset: stand facing the way that should count as forward and press
+  X + Y + A + B.
+
+This is the one place where the bridge sends something it did not measure, and only when the
+option is switched on. `robot/arms_only.py` says exactly what is real and what is not.
 
 ## Fingers
 
@@ -327,6 +356,7 @@ The guide is taken from the robot's configuration and vendor notes.
 | `robot/teleop_service.py` | Control page server |
 | `web/index.html` | The control page |
 | `web/gestures.svg` | Picture guide to the hand gestures |
+| `robot/arms_only.py`, `config/arms_only_skeleton.json` | Body skeleton for teleoperating without motion trackers |
 | `robot/data_collection.py` | Episode recording, upload, and delete-after-receipt |
 | `robot/stream_monitor.py` | Short check that the streams of an episode are arriving |
 | `server/review.html`, `server/make_preview.py` | The server's review page and its preview videos |
@@ -389,6 +419,7 @@ recommended path.
 | ✅ | Episodes recorded during real teleoperation upload and convert; hand commands are used as the action |
 | ❌ | Arm, waist and neck commands in the action: the stream that carries the arm commands was added after the last recording and is unconfirmed |
 | ❌ | Head options, return to start and keep-one-arm-still are built but have not been tried on the robot |
+| ❌ | Arms only has not been tried on the robot, and its estimated elbows have not been compared with tracker data |
 | ❌ | The dataset has not been loaded with the LeRobot library itself yet |
 | ❌ | No pedal has been connected yet (the keys and sound cues work from a keyboard) |
 | ❌ | The right armpit camera cannot be recorded in usable quality |

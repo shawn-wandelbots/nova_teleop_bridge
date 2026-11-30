@@ -408,6 +408,9 @@ window.addEventListener("keydown", ev => {
   if (ev.repeat || !last || !last.settings) return;
   const hk = last.settings.data_collection.hotkeys, k = keyName(ev);
   if (!k) return;
+  // While typing in a field, plain letters and digits are text, not commands.
+  const typing = t && (t.tagName === "TEXTAREA" || t.tagName === "SELECT" || (t.tagName === "INPUT" && !["checkbox", "button", "submit"].includes(t.type)));
+  if (typing && !/^F\d+$/.test(ev.code) && !ev.ctrlKey && !ev.altKey && !ev.metaKey) return;
   for (const kind of ["start", "stop", "discard"]) if (hk[kind] && hk[kind] === k) { ev.preventDefault(); recAction(kind); return; }
 });
 
@@ -420,7 +423,8 @@ function renderData(d, set) {
   $("b-rec-discard").disabled = !d.recording && !(d.last_episode && !d.last_episode.discarded);
   $("b-rec-discard").textContent = d.recording ? "Delete this episode" : "Delete last episode";
   const hk = set.hotkeys;
-  $("rec-keys").textContent = "Keys while this page is active: " + (hk.start || "–") + " start · " + (hk.stop || "–") + " stop and keep · " + (hk.discard || "–") + " delete.";
+  const nice = k => k ? k.replace(/\b(Digit|Key|Numpad)(?=\w)/g, "") : "–";
+  $("rec-keys").textContent = "Keys while this page is active (not while typing in a field): " + nice(hk.start) + " start · " + nice(hk.stop) + " stop and keep · " + nice(hk.discard) + " delete.";
   if (lastRec !== null && lastRec !== d.recording && !ownAction) beep(d.recording ? "start" : "stop");
   lastRec = d.recording; ownAction = false;
   pill($("p-rec"), "Recording: " + (d.recording ? "ON" : !d.enabled ? "switched off in Settings" : "off"), d.recording ? "live" : "");

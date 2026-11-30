@@ -7,7 +7,11 @@ The robot deletes its copy of an episode only after this server has answered "co
 receipt, and the server writes a receipt only after reading every file back from its own disk
 and comparing size and SHA-256 with the robot's list.
 
+    GET  /                                        review page: list of episodes, preview videos
     GET  /api/health                              free space, number of episodes
+    GET  /api/episodes                            list for the review page
+    GET  /api/episodes/<id>/preview/<name>.mp4    small preview video (made after commit when
+                                                  --preview-python is given)
     GET  /api/episodes/<id>                       files already stored (lets an upload resume)
     PUT  /api/episodes/<id>/files/<path>          one file; header X-Sha256 must match the body
     POST /api/episodes/<id>/commit                body = manifest; answers with the receipt
@@ -26,7 +30,9 @@ import json
 import os
 import re
 import shutil
+import subprocess
 import sys
+import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -87,6 +93,31 @@ class Handler(BaseHTTPRequestHandler):
     root = ""
     token = ""
     min_free = 0
+    preview_python = ""
+
+    def _episode_list(self):
+        eps = os.path.join(self.root, "episodes")
+        out = []
+        for ep in sorted(os.listdir(eps), reverse=True)[:200]:
+            d = os.path.join(eps, ep)
+            try:
+                with open(os.path.join(d, "episode.json")) as fh:
+                    info = json.load(fh)
+            except (OSError, ValueError):
+                continue
+            pv = os.path.join(d, "preview")
+            previews = sorted(f for f in os.listdir(pv) if f.endswith(".mp4") and not f.endswith(".part.mp4")) \
+                if os.path.isdir(pv) else []
+            size = 0
+            for r, _, names in os.walk(os.path.join(d, "bag")):
+                size += sum(os.path.getsize(os.path.join(r, n)) for n in names)
+            out.append({"episode": ep, "task": info.get("task", ""), "operator": info.get("operator", ""),
+                        "start_unix": info.get("start_unix", 0), "duration_s": info.get("duration_s", 0),
+                        "warnings": info.get("warnings", []), "bytes": size,
+                        "streams": [{"name": t["name"], "messages": t.get("messages", 0)} for t in info.get("topics", [])],
+                        "committed": os.path.exists(os.path.join(d, "receipt.json")), "previews": previews,
+                        "preview_note": "" if self.preview_python else "Preview videos are switched off on this server."})
+        return out
 
     def log_message(self, fmt, *args):
         print("[ingest %s] %s" % (time.strftime("%H:%M:%S"), fmt % args), flush=True)
@@ -115,13 +146,45 @@ class Handler(BaseHTTPRequestHandler):
         return (ep, rest) if ID_RE.match(ep) else (None, None)
 
     def do_GET(self):
+        path = self.path.split("?", 1)[0]
+        if path in ("/", "/index.html"):                 # the page itself holds no data
+            try:
+                with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "review.html"), "rb") as fh:
+                    body = fh.read()
+            except OSError:
+                return self._send(404, {"error": "review.html is missing"})
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(body)
+            return
         if not self._auth():
             return
-        path = self.path.split("?", 1)[0]
         eps = os.path.join(self.root, "episodes")
+        if path == "/api/episodes":
+            disc = os.path.join(self.root, "discarded")
+            return self._send(200, {"root": self.root, "free_gb": round(shutil.disk_usage(self.root).free / GB, 1),
+                                    "discarded": len(os.listdir(disc)) if os.path.isdir(disc) else 0,
+                                    "episodes": self._episode_list()})
+        ep, rest = self._episode(path)
+        if ep is not None and rest.startswith("preview/"):
+            name = rest[len("preview/"):]
+            full = os.path.join(eps, ep, "preview", name)
+            if not PART_RE.match(name) or not name.endswith(".mp4") or not os.path.isfile(full):
+                return self._send(404, {"error": "no such preview"})
+            self.send_response(200)
+            self.send_header("Content-Type", "video/mp4")
+            self.send_header("Content-Length", str(os.path.getsize(full)))
+            self.end_headers()
+            with open(full, "rb") as fh:
+                shutil.copyfileobj(fh, self.wfile)
+            return
         if path == "/api/health":
             n = len([d for d in os.listdir(eps) if os.path.exists(os.path.join(eps, d, "receipt.json"))])
-            return self._send(200, {"ok": True, "free_gb": round(shutil.disk_usage(self.root).free / GB, 1),
+            return self._send(200, {"ok": True, "root": self.root,
+                                    "free_gb": round(shutil.disk_usage(self.root).free / GB, 1),
                                     "episodes_stored": n})
         ep, rest = self._episode(path)
         if ep is None or rest:
@@ -130,7 +193,7 @@ class Handler(BaseHTTPRequestHandler):
         files = []
         for root, _, names in os.walk(ep_dir):
             for n in names:
-                if n.endswith(".part") or n == "receipt.json":
+                if n.endswith(".part") or n == "receipt.json" or os.path.basename(root) == "preview":
                     continue
                 full = os.path.join(root, n)
                 files.append({"path": os.path.relpath(full, ep_dir).replace(os.sep, "/"),
@@ -239,12 +302,17 @@ class Handler(BaseHTTPRequestHandler):
         except OSError as e:
             return self._send(500, {"error": "could not write the receipt: %s" % e, "verified": False})
         self._send(200, receipt)
+        if self.preview_python:                         # after the robot has its answer
+            script = os.path.join(os.path.dirname(os.path.abspath(__file__)), "make_preview.py")
+            threading.Thread(target=lambda: subprocess.run([self.preview_python, script, ep_dir], capture_output=True),
+                             daemon=True).start()
 
 
-def make_server(root, token, listen_ip="0.0.0.0", port=8095, min_free_gb=5.0):
+def make_server(root, token, listen_ip="0.0.0.0", port=8095, min_free_gb=5.0, preview_python=""):
     root = os.path.abspath(os.path.expanduser(root))
     os.makedirs(os.path.join(root, "episodes"), exist_ok=True)
-    h = type("BoundHandler", (Handler,), {"root": root, "token": token, "min_free": int(min_free_gb * GB)})
+    h = type("BoundHandler", (Handler,), {"root": root, "token": token, "min_free": int(min_free_gb * GB),
+                                         "preview_python": preview_python})
     return ThreadingHTTPServer((listen_ip, port), h)
 
 
@@ -256,10 +324,13 @@ def main(argv=None):
     ap.add_argument("--listen-ip", default="0.0.0.0")
     ap.add_argument("--port", type=int, default=8095)
     ap.add_argument("--min-free-gb", type=float, default=5.0, help="refuse uploads below this much free space")
+    ap.add_argument("--preview-python", default="",
+                    help="Python that has the packages of server/requirements.txt; when given, a small "
+                         "preview video is made for every stored episode")
     a = ap.parse_args(argv)
     if len(a.token) < 8:
         sys.exit("a token of at least 8 characters is required (--token or NOVA_INGEST_TOKEN)")
-    srv = make_server(a.root, a.token, a.listen_ip, a.port, a.min_free_gb)
+    srv = make_server(a.root, a.token, a.listen_ip, a.port, a.min_free_gb, os.path.expanduser(a.preview_python))
     print("[ingest] storing episodes in %s, listening on %s:%d"
           % (os.path.abspath(os.path.expanduser(a.root)), a.listen_ip, a.port), flush=True)
     try:

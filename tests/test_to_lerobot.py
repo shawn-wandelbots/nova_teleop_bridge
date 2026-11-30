@@ -19,7 +19,7 @@ KEY = VPS + SPS + PPS + IDR
 def joints(t, n=2, value=None, names=None):
     t = np.asarray(t, dtype=float)
     pos = np.tile((t - 1.7e9)[:, None], (1, n)) if value is None else np.full((len(t), n), float(value))
-    return {"stamp": list(t), "log": list(t + 0.001), "names": names or ["j%d" % i for i in range(n)],
+    return {"stamp": list(t), "log": list(t + 0.001), "names": ["j%d" % i for i in range(n)] if names is None else names,
             "position": pos.tolist(), "velocity": np.zeros((len(t), n)).tolist(), "effort": np.zeros((len(t), n)).tolist()}
 
 
@@ -92,8 +92,20 @@ class TestConverterDecisions(unittest.TestCase):
                         {"/m/arm_joint_state": joints(self.T0 + np.arange(300) / 100.0, value=1.0),
                          "/m/arm_joint_command": joints(self.T0 + 0.5 + np.arange(200) / 100.0, value=7.0)})
         self.assertEqual(al["action_source"], {"arm": "command"})
-        self.assertEqual(al["action"][0, 0], 1.0)                 # before the first command: the state
-        self.assertEqual(al["action"][-1, 0], 7.0)
+        self.assertAlmostEqual(al["ticks"][0], self.T0 + 0.5, places=6)   # the episode starts with the commands
+        self.assertTrue(np.all(al["action"][:, 0] == 7.0))
+
+    def test_commands_without_names_or_in_another_order_still_line_up(self):
+        self.assertEqual(tl.command_order(["a", "b", "c"], [], 3), [0, 1, 2])
+        self.assertEqual(tl.command_order(["a", "b", "c"], ["c", "a", "b"], 3), [1, 2, 0])
+        self.assertIsNone(tl.command_order(["a", "b", "c"], [], 2))
+        self.assertIsNone(tl.command_order(["a", "b", "c"], ["a", "b", "x"], 3))
+        t = self.T0 + np.arange(60) / 30.0
+        cmd = joints(self.T0 + np.arange(300) / 100.0, value=7.0, names=[])
+        cmd["width"] = 2
+        al = self.align({"/hal/a_camera/stream": video(list(t))},
+                        {"/m/arm_joint_state": joints(self.T0 + np.arange(300) / 100.0, value=1.0), "/m/arm_joint_command": cmd})
+        self.assertEqual(al["action_source"], {"arm": "command"})
 
     def test_short_loss_is_bridged_long_loss_skips_the_episode(self):
         t = list(self.T0 + np.arange(90) / 30.0)

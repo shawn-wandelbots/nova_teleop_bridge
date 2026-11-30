@@ -176,6 +176,8 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--discovery-port", type=int, default=discovery.DEFAULT_DISCOVERY_PORT,
                     help="UDP port of the discovery responder (default %(default)s)")
     ap.add_argument("--allow-no-body", action="store_true", help="accept frames without body tracking")
+    ap.add_argument("--freeze-arm", choices=["none", "left", "right"], default="none",
+                    help="with --robot-input: pass this arm's grip on as released, so the robot does not move it")
     ap.add_argument("--allow-synthetic", action="store_true",
                     help="with --publish: also publish frames produced by the fake SDK (never do this on a live robot)")
     ap.add_argument("--allow-other-publishers", action="store_true",
@@ -202,7 +204,7 @@ def main(argv=None) -> int:
                     require_body=not a.allow_no_body,
                     allow_synthetic=(not live) or a.allow_synthetic)
     cfg = load_config(a.config)
-    core = BridgeCore(cfg, limits, sender_ip=a.sender_ip, log=log, robot_frame=True)
+    core = BridgeCore(cfg, limits, sender_ip=a.sender_ip, log=log, robot_frame=True, freeze_arm=a.freeze_arm)
 
     stop = {"flag": False, "sig": None}
 

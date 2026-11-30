@@ -133,16 +133,52 @@ def load_recording_config(path):
     return cfg
 
 
+def ros_env_lines(cfg):
+    r = cfg["ros"]
+    lines = ["source %s" % shlex.quote(r["setup"]), "export ROS_DOMAIN_ID=%d" % int(r["domain_id"])]
+    for p in r.get("extra_prefixes", []):
+        q = shlex.quote(p)
+        lines.append('export AMENT_PREFIX_PATH=%s:"$AMENT_PREFIX_PATH" PYTHONPATH=%s/%s:"$PYTHONPATH" '
+                     'LD_LIBRARY_PATH=%s/lib:"$LD_LIBRARY_PATH"' % (q, q, r["python_lib"], q))
+    return lines
+
+
+def ros_probe_command(cfg):
+    """Returns build(status_file, topics, seconds) -> argv for a one-off stream check."""
+    script = os.path.join(os.path.dirname(os.path.abspath(__file__)), "stream_monitor.py")
+
+    def build(status_file, topics, seconds):
+        cmd = "exec nice -n %d python3 %s --status-file %s --duration %s %s" % (
+            int(cfg["ros"].get("nice", 5)), shlex.quote(script), shlex.quote(status_file), seconds,
+            " ".join(shlex.quote(t) for t in topics))
+        return ["bash", "-c", "\n".join(ros_env_lines(cfg) + [cmd])]
+    return build
+
+
+def judge_streams(topics, measured, video_min_hz=20.0, data_min_hz=60.0):
+    """Turns a stream check into [(topic, ok, text)] for the required topics."""
+    out = []
+    for t in topics:
+        if not t.get("required"):
+            continue
+        m = (measured or {}).get(t["name"])
+        video = t["group"] != "robot"
+        need = video_min_hz if video else data_min_hz
+        if m is None or not m.get("seen"):
+            out.append((t["name"], False, "not found on the robot"))
+        elif m["hz"] < need:
+            out.append((t["name"], False, "%.0f per second, expected at least %.0f" % (m["hz"], need)))
+        else:
+            out.append((t["name"], True, "%.0f per second" % m["hz"]))
+    return out
+
+
 def ros_recorder_command(cfg):
     """Returns build(out_dir, topics) -> argv for ``ros2 bag record`` with the robot's ROS set-up."""
     r = cfg["ros"]
 
     def build(out_dir, topics):
-        lines = ["source %s" % shlex.quote(r["setup"]), "export ROS_DOMAIN_ID=%d" % int(r["domain_id"])]
-        for p in r.get("extra_prefixes", []):
-            q = shlex.quote(p)
-            lines.append('export AMENT_PREFIX_PATH=%s:"$AMENT_PREFIX_PATH" PYTHONPATH=%s/%s:"$PYTHONPATH" '
-                         'LD_LIBRARY_PATH=%s/lib:"$LD_LIBRARY_PATH"' % (q, q, r["python_lib"], q))
+        lines = ros_env_lines(cfg)
         rec = "exec nice -n %d ros2 bag record -s %s -o %s --disable-keyboard-controls %s" % (
             int(r.get("nice", 5)), shlex.quote(r.get("storage", "mcap")), shlex.quote(out_dir),
             " ".join(shlex.quote(t) for t in topics))
@@ -154,7 +190,7 @@ class DataCollection:
     """Records episodes into the spool and uploads finished ones.  Thread-safe."""
 
     def __init__(self, get_settings, recording_cfg, build_cmd=None, context=None,
-                 upload_interval=5.0, watch_interval=2.0, stop_timeout=20.0):
+                 upload_interval=5.0, watch_interval=2.0, stop_timeout=20.0, probe_cmd=None, run_dir=None):
         self.get_settings = get_settings          # () -> the "data_collection" settings dict
         self.cfg = recording_cfg
         self.build_cmd = build_cmd or ros_recorder_command(recording_cfg)
@@ -165,6 +201,11 @@ class DataCollection:
         self.last_episode = None                  # summary of the last finished one
         self.upload = {"state": "idle", "episode": "", "error": "", "last_ok": "", "last_ok_t": 0,
                        "sent_bytes": 0, "total_bytes": 0}
+        self.probe_cmd = probe_cmd                # None = stream checks switched off
+        self.run_dir = run_dir or os.path.join(os.path.expanduser("~"), ".local", "state", "nova_teleop")
+        self.probe = {"t": 0.0, "running": False, "topics": {}, "error": ""}
+        self.history = []                         # newest last; also kept in <spool>/history.jsonl
+        self._history_loaded = False
         self.closing = False
         self._up_lock = threading.Lock()          # held while an episode is uploaded or deleted
         self._wake = threading.Event()
@@ -178,6 +219,87 @@ class DataCollection:
     def selected_topics(self):
         cams = self.get_settings().get("cameras", {})
         return [t for t in self.cfg["topics"] if t["group"] == "robot" or cams.get(t["group"])]
+
+    # ---- episode list ------------------------------------------------------------------------
+    def _history_path(self):
+        return os.path.join(self.spool(), "history.jsonl")
+
+    def _load_history(self):
+        if self._history_loaded:
+            return
+        self._history_loaded = True
+        try:
+            with open(self._history_path()) as fh:
+                rows = {}
+                for line in fh:
+                    try:
+                        r = json.loads(line)
+                        rows[r["id"]] = dict(rows.get(r["id"], {}), **r)
+                    except (ValueError, KeyError, TypeError):
+                        continue
+            self.history = list(rows.values())[-200:]
+        except OSError:
+            pass
+
+    def note(self, ep_id, **fields):
+        """Adds to the episode list shown on the page (and to its file)."""
+        row = dict(fields, id=ep_id)
+        with self.lock:
+            self._load_history()
+            for h in self.history:
+                if h["id"] == ep_id:
+                    h.update(row)
+                    break
+            else:
+                self.history.append(row)
+            del self.history[:-200]
+        try:
+            os.makedirs(self.spool(), exist_ok=True)
+            with open(self._history_path(), "a") as fh:
+                fh.write(json.dumps(row) + "\n")
+        except OSError:
+            pass
+
+    # ---- stream check ------------------------------------------------------------------------
+    def check_streams(self, seconds=2.0, wait=False):
+        """Starts a short check that the selected streams deliver.  Never during a recording
+        (the recorder's own counts tell the same afterwards)."""
+        with self.lock:
+            if self.probe_cmd is None or self.probe["running"] or self.rec is not None:
+                return False
+            self.probe["running"] = True
+        topics = [t["name"] for t in self.selected_topics() if t.get("required")]
+
+        def run():
+            path = os.path.join(self.run_dir, "stream_check.json")
+            err, measured = "", {}
+            try:
+                os.makedirs(self.run_dir, exist_ok=True)
+                if os.path.exists(path):
+                    os.remove(path)
+                subprocess.run(self.probe_cmd(path, topics, seconds), stdout=subprocess.DEVNULL,
+                               stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL, timeout=seconds + 20)
+                with open(path) as fh:
+                    measured = json.load(fh)["topics"]
+            except (OSError, ValueError, KeyError, subprocess.SubprocessError) as e:
+                err = "the stream check did not finish: %s" % e
+            with self.lock:
+                self.probe = {"t": time.time(), "running": False, "topics": measured, "error": err}
+        th = threading.Thread(target=run, daemon=True)
+        th.start()
+        if wait:
+            th.join()
+        return True
+
+    def streams_report(self, max_age=150.0):
+        """{"age_s", "running", "fresh", "items": [{"topic", "ok", "text"}], "error"}"""
+        with self.lock:
+            p = dict(self.probe)
+        age = time.time() - p["t"] if p["t"] else None
+        items = [{"topic": t, "ok": ok, "text": text}
+                 for t, ok, text in judge_streams(self.selected_topics(), p["topics"])] if p["t"] and not p["error"] else []
+        return {"age_s": round(age, 1) if age is not None else None, "running": p["running"], "error": p["error"],
+                "fresh": age is not None and age <= max_age, "items": items, "enabled": self.probe_cmd is not None}
 
     # ---- recording --------------------------------------------------------------------------
     def recording(self):
@@ -215,6 +337,7 @@ class DataCollection:
             logfh.close()
             self.rec = {"id": ep_id, "dir": ep_dir, "proc": proc, "t0": time.time(), "topics": topics,
                         "task": s["task"], "operator": s["operator"], "context_start": self.context()}
+        self.note(ep_id, state="recording", start_unix=time.time(), task=s["task"], operator=s["operator"])
         log("episode %s: recording started" % ep_id)
         return ep_id
 
@@ -249,7 +372,7 @@ class DataCollection:
                                 "each message is the head computer's clock at reception; camera "
                                 "messages also carry the camera's own timestamp."},
             "topics": [dict(t, messages=counts.get(t["name"], 0)) for t in rec["topics"]],
-            "warnings": warnings,
+            "warnings": warnings, "events": rec.get("events", []),
             "context_start": rec["context_start"], "context_end": self.context(),
         }
         with open(os.path.join(rec["dir"], "episode.json"), "w") as fh:
@@ -265,6 +388,13 @@ class DataCollection:
                    "warnings": warnings, "stop_reason": reason}
         with self.lock:
             self.last_episode = summary
+            if not warnings and proc.returncode in (0, None, -2, 130):
+                # a clean episode proves the streams deliver: counts as a fresh stream check
+                self.probe = {"t": time.time(), "running": False, "error": "", "topics": {
+                    t["name"]: {"hz": counts.get(t["name"], 0) / max(t1 - rec["t0"] - 2.0, 1.0), "seen": True}
+                    for t in rec["topics"]}}
+        self.note(rec["id"], state="waiting", duration_s=info["duration_s"], bytes=manifest["total_bytes"],
+                  warnings=warnings, stop_reason=reason)
         log("episode %s: stopped after %.1f s, %.1f MB, %d warning(s)"
             % (rec["id"], info["duration_s"], manifest["total_bytes"] / 1e6, len(warnings)))
         self._wake.set()
@@ -300,6 +430,7 @@ class DataCollection:
         if rec is not None:
             self._halt(rec["proc"])
             shutil.rmtree(rec["dir"], ignore_errors=True)
+            self.note(rec["id"], state="deleted", duration_s=round(time.time() - rec["t0"], 1))
             log("episode %s: deleted while recording" % rec["id"])
             return {"id": rec["id"], "where": "recording"}
         with self.lock:
@@ -325,6 +456,7 @@ class DataCollection:
         with self.lock:
             if self.last_episode and self.last_episode["id"] == ep_id:
                 self.last_episode = dict(self.last_episode, discarded=True)
+        self.note(ep_id, state="deleted")
         log("episode %s: deleted (%s)" % (ep_id, "moved aside on the server" if on_server else "on the robot"))
         return {"id": ep_id, "where": "server" if on_server else "robot"}
 
@@ -463,6 +595,7 @@ class DataCollection:
                                 headers={"Content-Type": "application/json"}, timeout=600)
         if not receipt_matches(manifest, receipt):
             raise RuntimeError("the server's receipt for %s does not match what was sent; nothing deleted" % ep_id)
+        self.note(ep_id, state="stored", stored_unix=time.time())
         if s["keep_local_copy"]:
             with open(os.path.join(ep_dir, "receipt.json"), "w") as fh:
                 json.dump(receipt, fh, indent=2)
@@ -490,4 +623,12 @@ class DataCollection:
         out["free_gb"] = round(free_bytes(spool) / GB, 1)
         out["spool_gb"] = round(dir_bytes(spool) / GB, 2) if os.path.isdir(spool) else 0.0
         out["topics"] = [{"name": t["name"], "group": t["group"]} for t in self.selected_topics()]
+        with self.lock:
+            self._load_history()
+            hist = [dict(h) for h in self.history[-15:]]
+        for h in hist:
+            if h.get("state") == "waiting" and out["upload"]["episode"] == h["id"]:
+                h["state"] = "uploading"
+        out["history"] = hist[::-1]
+        out["streams"] = self.streams_report()
         return out

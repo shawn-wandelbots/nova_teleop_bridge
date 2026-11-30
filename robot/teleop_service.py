@@ -59,8 +59,11 @@ DEFAULT_SETTINGS = {
     "bridge": {"sender_ip": "", "port": 39500},
     # What the robot does when the operator closes the connection in the headset.
     "session": {"leave_teleop_on_disconnect": True},
+    # none | left | right: that arm does not follow the operator (its grip is passed on as released).
+    "teleop": {"freeze_arm": "none"},
     "data_collection": {
         "enabled": False,
+        "require_ready": True,               # refuse to start recording unless every check passes
         "task": "",
         "operator": "",
         "server_url": "",
@@ -126,6 +129,8 @@ def validate_settings(s):
             raise ValueError("headset address is not a valid IPv4 address")
     if not 1 <= d["min_free_gb"] <= 500:
         raise ValueError("free space to keep must be 1..500 GB")
+    if s["teleop"]["freeze_arm"] not in ("none", "left", "right"):
+        raise ValueError("freeze arm must be none, left or right")
     keys = [d["hotkeys"][k] for k in ("start", "stop", "discard")]
     for k in keys:
         if k and not HOTKEY_RE.match(k):
@@ -136,6 +141,21 @@ def validate_settings(s):
     if len(d["task"]) > 200 or len(d["operator"]) > 100:
         raise ValueError("task or operator name is too long")
     return s
+
+
+TA_STATUS_KEYS = ("lifecycle_state", "active_preset", "mocap_calibrated", "mocap_running", "work_state",
+                  "control_mode", "upper_body_mode", "head_control_mode", "incremental_mode_active",
+                  "custom_homing_active", "collect_reset_active", "emergency_stopped", "input_hz",
+                  "whole_body_reset_state", "last_action_result")
+HEAD_MODES = {sess.HEAD_OPERATOR: "TA_HEAD_CONTROL_MODE_MOCAP_RETARGET",
+              sess.HEAD_HANDS: "TA_HEAD_CONTROL_MODE_FOLLOW_HAND",
+              sess.HEAD_LOCKED: "TA_HEAD_CONTROL_MODE_STATIC_JOINT_ANGLES"}
+
+
+class NotReady(RuntimeError):
+    def __init__(self, items):
+        super().__init__("Not ready to record: " + "; ".join(i["label"] for i in items))
+        self.items = items
 
 
 class Service:
@@ -159,9 +179,17 @@ class Service:
         self.last_interaction = 0.0
         self.bad_tries = 0
         self.locked_until = 0.0
-        self.data = dc.DataCollection(lambda: self.settings["data_collection"],
-                                      dc.load_recording_config(args.recording_config),
-                                      build_cmd=getattr(args, "recorder_cmd", None), context=self._episode_context)
+        rec_cfg = dc.load_recording_config(args.recording_config)
+        self.data = dc.DataCollection(lambda: self.settings["data_collection"], rec_cfg,
+                                      build_cmd=getattr(args, "recorder_cmd", None), context=self._episode_context,
+                                      probe_cmd=getattr(args, "probe_cmd", dc.ros_probe_command(rec_cfg)),
+                                      run_dir=args.run_dir)
+        self.ta = {}                  # what the robot's teleop program reports (only in teleop mode)
+        self.head_wanted = sess.HEAD_UNSET      # chosen in the headset app
+        self.head_note = ""
+        self._head_tried = 0.0
+        self.home = {"t": 0.0, "result": "", "counter": None}
+        self.server_health = {"t": 0.0, "ok": None, "detail": ""}
         threading.Thread(target=self._poll_loop, daemon=True).start()
 
     # ---- page access ------------------------------------------------------------------------
@@ -253,8 +281,8 @@ class Service:
         return s
 
     # ---- robot calls ----------------------------------------------------------------------
-    def _rpc(self, base, method, timeout):
-        req = urllib.request.Request(base.rstrip("/") + "/rpc/" + method, data=b"{}",
+    def _rpc(self, base, method, timeout, body=None):
+        req = urllib.request.Request(base.rstrip("/") + "/rpc/" + method, data=json.dumps(body or {}).encode(),
                                      headers={"content-type": "application/json"}, method="POST")
         with urllib.request.urlopen(req, timeout=timeout) as r:
             return json.loads(r.read().decode() or "{}")
@@ -273,9 +301,127 @@ class Service:
                 boards[key] = self._tcp_open(ip, 22)
             inp = {"running": self._process_running("hal_remote"),
                    "controller_running": self._process_running("teleop_avatar")}
+            ta = {}
+            if robot.get("state") == TELEOP_STATE:
+                try:
+                    r = self._rpc(self.a.ta_url, "aimdk.protocol.TaService/GetServiceStatus", 1.5)
+                    ta = {k: r[k] for k in TA_STATUS_KEYS if k in r}
+                except (OSError, ValueError):
+                    pass
             with self.lock:
                 self.cache = {"robot": robot, "boards": boards, "input": inp}
+                self.ta = ta
+            try:
+                self._housekeeping(robot, ta)
+            except Exception as e:                  # the poller must never die
+                log("housekeeping: %s" % e)
             time.sleep(self.a.poll_s)
+
+    def _housekeeping(self, robot, ta):
+        now = time.time()
+        d = self.settings["data_collection"]
+        # the head mode chosen in the headset is applied whenever the robot reports another one
+        want = HEAD_MODES.get(self.head_wanted)
+        if want and ta and ta.get("head_control_mode") != want and now - self._head_tried > 4.0:
+            self._head_tried = now
+            self.head_note = self._ta_call("SetHeadControlMode", {"mode": want, "yaw_rad": 0.0, "pitch_rad": 0.0})
+            log("head control -> %s: %s" % (want, self.head_note or "ok"))
+        if d["server_url"] and now - self.server_health["t"] > 10.0:
+            try:
+                h = self.data._request(d, "GET", "/api/health", timeout=3)
+                self.server_health = {"t": now, "ok": True, "detail": "%s GB free" % h.get("free_gb", "?"),
+                                      "root": h.get("root", "")}
+            except (OSError, RuntimeError) as e:
+                self.server_health = {"t": now, "ok": False, "detail": str(e)[:160]}
+        if self.word and d["enabled"] and not self.data.recording():
+            rep = self.data.streams_report()
+            if rep["enabled"] and not rep["running"] and (rep["age_s"] is None or rep["age_s"] > 60.0):
+                self.data.check_streams()
+
+    def _ta_call(self, method, body=None):
+        """Calls the robot's teleop program.  Returns "" or what went wrong."""
+        try:
+            r = self._rpc(self.a.ta_url, "aimdk.protocol.TaService/" + method, 5.0, body)
+        except urllib.error.HTTPError as e:
+            return "robot refused: %s" % (e.read().decode(errors="replace")[:200] or e.reason)
+        except (OSError, ValueError) as e:
+            return "no answer from the robot's teleop program: %s" % e
+        h = r.get("header", {}) if isinstance(r, dict) else {}
+        code = str(h.get("code", "0"))
+        return "" if code in ("0", "") else (h.get("msg") or "robot answered with code " + code)
+
+    def set_head_wanted(self, mode):
+        if mode != sess.HEAD_UNSET and mode != self.head_wanted:
+            self.head_wanted, self._head_tried = mode, 0.0
+            log("headset asks for head control: %s" % HEAD_MODES.get(mode))
+
+    def return_to_start(self, counter):
+        """The operator pressed 'return to start' in the headset.  Once per counter value."""
+        if counter == self.home["counter"]:
+            return
+        self.home["counter"] = counter
+        with self.lock:
+            teleop = self.cache["robot"].get("state") == TELEOP_STATE
+        if not teleop:
+            self.home.update(t=time.time(), result="ignored: the robot is not in teleoperation mode")
+        else:
+            err = self._ta_call(self.a.home_call)
+            self.home.update(t=time.time(), result=err or "ok")
+        log("return to start (%s): %s" % (self.a.home_call, self.home["result"]))
+        with self.lock:
+            rec = self.data.rec
+            if rec is not None:
+                rec.setdefault("events", []).append({"t": time.time(), "event": "return_to_start",
+                                                     "result": self.home["result"]})
+
+    def readiness(self):
+        """[{"label", "ok", "detail"}]: everything that should be true before recording starts."""
+        with self.lock:
+            robot, ta = dict(self.cache["robot"]), dict(self.ta)
+        d = self.settings["data_collection"]
+        b = self._bridge_status()
+        link = b.get("link") or {}
+        items = []
+
+        def add(label, ok, detail=""):
+            items.append({"label": label, "ok": bool(ok), "detail": detail})
+        add("Robot is in teleoperation mode", robot.get("state") == TELEOP_STATE, "" if robot.get("reachable") else "robot does not answer")
+        live = b.get("running") and b.get("mode") == "live"
+        add("Headset link is live and healthy", live and link.get("state") == "active" and link.get("valid_hz", 0) >= 80,
+            "test mode" if not live else "%s frames a second" % link.get("valid_hz", 0))
+        if "mocap_calibrated" in ta:
+            add("Operator is calibrated", ta["mocap_calibrated"], "press X + Y + A + B" if not ta["mocap_calibrated"] else "")
+        rep = self.data.streams_report()
+        if rep["enabled"]:
+            if rep["error"]:
+                add("Cameras and joint data are arriving", False, rep["error"])
+            elif not rep["fresh"]:
+                add("Cameras and joint data are arriving", False, "being checked, try again in a few seconds")
+            else:
+                bad = [i for i in rep["items"] if not i["ok"]]
+                add("Cameras and joint data are arriving", not bad,
+                    "; ".join("%s: %s" % (i["topic"], i["text"]) for i in bad)
+                    or "%d streams checked %d s ago" % (len(rep["items"]), rep["age_s"]))
+        if not d["server_url"]:
+            add("Upload server answers", False, "no server address in Settings")
+        else:
+            add("Upload server answers", self.server_health["ok"], self.server_health["detail"])
+        free = dc.free_bytes(self.data.spool()) / dc.GB
+        add("Robot has free space", free >= d["min_free_gb"], "%.1f GB free" % free)
+        add("Task and operator are filled in", d["task"].strip() and d["operator"].strip(), "see Settings")
+        return items
+
+    def start_recording(self, force=False):
+        if self.settings["data_collection"]["require_ready"] and not force and not self.data.recording():
+            bad = [i for i in self.readiness() if not i["ok"]]
+            if bad:
+                raise NotReady(bad)
+        ep = self.data.start()
+        with self.lock:
+            rec = self.data.rec
+            if rec is not None and force:
+                rec.setdefault("events", []).append({"t": time.time(), "event": "started_without_ready_check"})
+        return ep
 
     @staticmethod
     def _tcp_open(ip, port):
@@ -340,6 +486,8 @@ class Service:
             if mode == "live":
                 cmd += ["--robot-input", "--robot-input-host", self.a.robot_input_host,
                         "--robot-input-port", str(self.a.robot_input_port)]
+            if mode == "live" and self.settings["teleop"]["freeze_arm"] != "none":
+                cmd += ["--freeze-arm", self.settings["teleop"]["freeze_arm"]]
             cmd += self.a.bridge_arg
             logfh = open(self.bridge_log, "ab")
             self.bridge = subprocess.Popen(cmd, stdout=logfh, stderr=subprocess.STDOUT, cwd=ROOT)
@@ -365,7 +513,9 @@ class Service:
         """Stored in every episode: what the robot and the headset link were doing."""
         with self.lock:
             robot = dict(self.cache.get("robot", {}))
-        ctx = {"robot": robot, "bridge_mode": self.bridge_mode if self.bridge_running() else None}
+        ctx = {"robot": robot, "bridge_mode": self.bridge_mode if self.bridge_running() else None,
+               "robot_teleop_program": dict(self.ta), "head_control_chosen_in_headset": HEAD_MODES.get(self.head_wanted),
+               "freeze_arm": self.settings["teleop"]["freeze_arm"]}
         try:
             with open(self.status_file) as fh:
                 ctx["link"] = json.load(fh)
@@ -426,6 +576,11 @@ class Service:
         snap["bridge"] = self._bridge_status()
         snap["settings"] = settings
         snap["data"] = self.data.status()
+        snap["ready"] = self.readiness()
+        snap["ta"] = dict(self.ta)
+        snap["head"] = {"wanted": HEAD_MODES.get(self.head_wanted), "note": self.head_note}
+        snap["home"] = {k: self.home[k] for k in ("t", "result")}
+        snap["server"] = dict(self.server_health)
         snap["closes_in"] = max(0, int(self.a.idle_close_s - self.idle_seconds()))
         snap["time"] = time.time()
         return snap
@@ -506,7 +661,12 @@ class Handler(BaseHTTPRequestHandler):
             elif path == "/api/bridge/stop":
                 self.svc.stop_bridge()
             elif path == "/api/record/start":
-                return self._send(200, {"ok": True, "episode": self.svc.data.start()})
+                try:
+                    return self._send(200, {"ok": True, "episode": self.svc.start_recording(bool(body.get("force")))})
+                except NotReady as e:
+                    return self._send(409, {"error": str(e), "not_ready": e.items})
+            elif path == "/api/streams/check":
+                self.svc.data.check_streams()
             elif path == "/api/record/stop":
                 return self._send(200, {"ok": True, "episode": self.svc.data.stop()})
             elif path == "/api/record/discard":
@@ -533,6 +693,9 @@ def build_parser():
                     help="bridge log and status snapshot live here")
     ap.add_argument("--sm-url", default="http://10.42.10.12:51011", help="robot state service")
     ap.add_argument("--skillpilot-url", default="http://10.42.10.12:52893", help="service that switches teleop on/off")
+    ap.add_argument("--ta-url", default="http://127.0.0.1:56623", help="the robot's teleop program (TaService)")
+    ap.add_argument("--home-call", default="EnterCustomHome",
+                    help="TaService call made for 'return to start' from the headset (default %(default)s)")
     ap.add_argument("--robot-input-host", default="127.0.0.1")
     ap.add_argument("--robot-input-port", type=int, default=25618)
     ap.add_argument("--recording-config", default=os.path.join(ROOT, "config", "recording.json"),
@@ -601,7 +764,7 @@ class Gate:
 
     def _on_datagram(self, data, ip, now):
         try:
-            kind, sid, word = sess.unpack(data)
+            kind, sid, word, arg = sess.unpack_ex(data)
         except ValueError:
             return
         only = self.svc.settings["bridge"]["sender_ip"]
@@ -610,6 +773,7 @@ class Gate:
         if kind == sess.HELLO:
             if self.peer == (ip, sid):
                 self.last_hello = now
+                self.svc.set_head_wanted(arg & 0xFF)
                 return
             if self.ended == (ip, sid):
                 self.ended_hello = now              # closed for this connection; see step() for the way back
@@ -619,6 +783,10 @@ class Gate:
             self.peer, self.last_hello = (ip, sid), now
             self.resumable = False
             self._open(word, "headset %s connected" % ip)
+            self.svc.set_head_wanted(arg & 0xFF)
+        elif kind == sess.COMMAND:
+            if self.peer == (ip, sid) and word == self.svc.word and arg >> 8 == sess.CMD_RETURN_TO_START:
+                threading.Thread(target=self.svc.return_to_start, args=(arg & 0xFF,), daemon=True).start()
         elif kind == sess.BYE and self.peer == (ip, sid):
             self._close("headset closed the connection")
             self.svc.headset_left()

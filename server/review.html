@@ -1,0 +1,68 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Nova Teleop – stored episodes</title>
+<style>
+  :root { --bg:#141623; --card:#171927; --text:#E5E7EB; --muted:#9CA3AF; --line:#2A2D3E; --primary:#8E56FC; }
+  body { margin:0; background:var(--bg); color:var(--text); font:15px/1.5 system-ui,sans-serif; }
+  main { max-width:1100px; margin:0 auto; padding:24px 16px 60px; }
+  h1 { font-size:22px; margin:0 0 4px; } p.sub { color:var(--muted); margin:0 0 20px; }
+  .card { background:var(--card); border:1px solid var(--line); border-radius:14px; padding:16px 18px; margin-bottom:14px; }
+  .row { display:flex; gap:10px; flex-wrap:wrap; align-items:center; }
+  .k { color:var(--muted); } .warn { color:#FBBF24; }
+  button, input { font:inherit; border-radius:10px; border:1px solid var(--line); background:#020617; color:var(--text); padding:8px 12px; }
+  button { background:var(--primary); border-color:var(--primary); color:#fff; cursor:pointer; }
+  video { width:100%; max-width:520px; border-radius:10px; background:#000; margin:10px 10px 0 0; }
+  .vids { display:flex; flex-wrap:wrap; }
+  h2 { font-size:16px; margin:0; }
+</style></head><body><main>
+<h1>Stored episodes</h1>
+<p class="sub" id="sub">Episodes the robot has handed over and this server has checked.</p>
+<div class="card" id="login" hidden><form id="f" class="row"><label for="t">Server password (the token set in the robot's Settings)</label>
+  <input type="password" id="t" autocomplete="off"><button>Open</button><span id="err" class="warn"></span></form></div>
+<div id="list"></div>
+</main><script>
+const $ = id => document.getElementById(id);
+let token = sessionStorage.getItem("nova_token") || "";
+async function api(path) {
+  const r = await fetch(path, { headers: { "X-Nova-Token": token }, cache: "no-store" });
+  if (r.status === 401) throw new Error("auth");
+  if (!r.ok) throw new Error("Server answered " + r.status);
+  return r;
+}
+function fmt(sec) { sec = Math.round(sec); return Math.floor(sec / 60) + ":" + String(sec % 60).padStart(2, "0"); }
+async function load() {
+  let d;
+  try { d = await (await api("/api/episodes")).json(); }
+  catch (e) { $("login").hidden = false; $("err").textContent = token && e.message !== "auth" ? e.message : (token ? "Wrong password." : ""); return; }
+  $("login").hidden = true;
+  $("sub").textContent = d.episodes.length + " episode(s) in " + d.root + "/episodes · " + d.free_gb + " GB free on this server" + (d.discarded ? " · " + d.discarded + " deleted by the operator" : "");
+  const list = $("list"); list.innerHTML = "";
+  for (const e of d.episodes) {
+    const c = document.createElement("div"); c.className = "card";
+    const h = document.createElement("div"); h.className = "row";
+    const t = document.createElement("h2"); t.textContent = new Date(e.start_unix * 1000).toLocaleString() + " · " + (e.task || "no task name"); h.appendChild(t);
+    const m = document.createElement("span"); m.className = "k";
+    m.textContent = fmt(e.duration_s) + " · " + (e.bytes / 1e6).toFixed(1) + " MB · operator " + (e.operator || "–") + " · " + e.episode + (e.committed ? "" : " · not complete yet");
+    h.appendChild(m); c.appendChild(h);
+    if (e.warnings.length) { const w = document.createElement("div"); w.className = "warn"; w.textContent = "Warnings: " + e.warnings.join("; "); c.appendChild(w); }
+    const s = document.createElement("div"); s.className = "k"; s.textContent = e.streams.map(x => x.name.split("/").slice(-2).join("/") + " " + x.messages).join(" · "); c.appendChild(s);
+    const vids = document.createElement("div"); vids.className = "vids"; c.appendChild(vids);
+    if (e.previews.length) {
+      const b = document.createElement("button"); b.textContent = "Show video"; b.style.marginTop = "10px";
+      b.onclick = async () => {
+        b.disabled = true; b.textContent = "Loading…";
+        for (const p of e.previews) {
+          const blob = await (await api("/api/episodes/" + e.episode + "/preview/" + p)).blob();
+          const v = document.createElement("video"); v.controls = true; v.muted = true; v.src = URL.createObjectURL(blob); v.title = p; vids.appendChild(v);
+        }
+        b.remove();
+      };
+      c.appendChild(b);
+    } else { const n = document.createElement("div"); n.className = "k"; n.textContent = e.preview_note || "No preview video."; c.appendChild(n); }
+    list.appendChild(c);
+  }
+  if (!d.episodes.length) list.innerHTML = '<div class="card">No episodes stored yet.</div>';
+}
+$("f").onsubmit = ev => { ev.preventDefault(); token = $("t").value; sessionStorage.setItem("nova_token", token); load(); };
+load(); setInterval(() => { if ($("login").hidden && !document.querySelector("video")) load(); }, 10000);
+</script></body></html>

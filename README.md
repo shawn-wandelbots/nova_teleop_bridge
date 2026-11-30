@@ -185,6 +185,24 @@ with a button and a key:
 Three short low tones mean "that did not work" (for example *start* while already recording).
 Closing the connection in the headset also ends the episode.
 
+**Seeing that it records.** While an episode runs, a red bar across the top of the page shows
+RECORDING with the running time and size, and the browser tab title changes too. After
+*Stop and keep* the page says how long and large the episode was, and again when the server
+has confirmed it. The **Episodes** list shows each episode and where it is now: recording, on
+the robot, uploading, stored on the server, or deleted.
+
+**Ready to record?** The page shows a checklist and refuses to start until all of it holds
+(*Record anyway* overrides, and the episode notes that):
+
+- the robot is in teleoperation mode, the headset link is live and healthy, the operator is calibrated,
+- the chosen cameras and the joint data are arriving (a two-second check, repeated about once a minute),
+- the upload server answers, accepts the password and has space,
+- the robot has free space, and task and operator are filled in.
+
+**Looking at stored episodes.** Open the server's address in a browser
+(`http://<server>:8095/`): it lists the stored episodes and plays a small preview video of
+each. It asks for the server password once.
+
 **Foot pedal.** Give each pedal one of the keys in the pedal's own software (for an Elgato
 pedal: a *Hotkey* action per pedal). The keys can be changed in Settings. They only work while
 the control page is the active browser window, so click the page once before you start.
@@ -246,7 +264,8 @@ episode keeps exactly what arrived; the converter below reports every such loss.
 **The server side** is one file with no dependencies:
 
 ```bash
-python3 server/ingest_server.py --root ~/nova_teleop_data --token <a secret of your choice>
+python3 server/ingest_server.py --root ~/nova_teleop_data --token <a secret of your choice> \
+    --preview-python <python that has the packages of server/requirements.txt>
 ```
 
 Put the server's address (`http://<server>:8095`) and the same secret into Settings on the
@@ -281,6 +300,16 @@ State and action hold arms, hands, waist and neck (39 values), named after the r
 Arm, waist and neck values are in radians; the hand values are the hand motors' own units
 (0 to 4095). Velocity and effort are stored as extra columns.
 
+## Options during teleoperation
+
+| Option | Where | What it does |
+|---|---|---|
+| Robot head | Headset app, setup screen | Follows the operator's head, follows the hands, or stays locked straight ahead. Uses the robot's own head control modes |
+| Return to start | Left controller: hold the menu button for one second | Asks the robot's teleop program to move back to its home pose |
+| Keep one arm still | Control page, Settings | The bridge passes that arm's grip on as released, so the robot does not move it. The finger trigger still works |
+
+The head choice, a return to start and a still arm are written into every episode.
+
 ## Fingers
 
 The robot's own hand program closes the fingers with the index trigger and offers four
@@ -299,6 +328,8 @@ The guide is taken from the robot's configuration and vendor notes.
 | `web/index.html` | The control page |
 | `web/gestures.svg` | Picture guide to the hand gestures |
 | `robot/data_collection.py` | Episode recording, upload, and delete-after-receipt |
+| `robot/stream_monitor.py` | Short check that the streams of an episode are arriving |
+| `server/review.html`, `server/make_preview.py` | The server's review page and its preview videos |
 | `server/ingest_server.py` | Runs on your server: receives episodes and proves they are stored intact |
 | `server/to_lerobot.py` | Runs on your server: builds a LeRobot dataset from stored episodes |
 | `config/recording.json` | Which streams one episode records |
@@ -355,9 +386,11 @@ recommended path.
 | ❌ | The axis mapping between the headset app and the robot (`config/transform.json`) is still marked provisional |
 | ❌ | Depth pictures: not reachable on the robot's head computer |
 | ✅ | That episode converts to a LeRobot v2.1 dataset: the table reads back, and each video has exactly one picture per row |
+| ✅ | Episodes recorded during real teleoperation upload and convert; hand commands are used as the action |
+| ❌ | Arm, waist and neck commands in the action: the stream that carries the arm commands was added after the last recording and is unconfirmed |
+| ❌ | Head options, return to start and keep-one-arm-still are built but have not been tried on the robot |
 | ❌ | The dataset has not been loaded with the LeRobot library itself yet |
-| ❌ | Recording while teleoperating has not been tried yet, only with the robot standing still. Whether the command streams fill is therefore unconfirmed |
-| ❌ | The hotkeys and sound cues have not been tried in a browser yet, and no pedal was connected |
+| ❌ | No pedal has been connected yet (the keys and sound cues work from a keyboard) |
 | ❌ | The right armpit camera cannot be recorded in usable quality |
 | ❌ | Wrist cameras: none fitted yet |
 

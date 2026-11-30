@@ -29,6 +29,8 @@
     {"name": "/motion/control/neck_joint_state",         "group": "robot",        "required": true},
     {"name": "/motion/control/leg_joint_state",          "group": "robot",        "required": false},
     {"name": "/motion/control/arm_joint_command",        "group": "robot",        "required": false},
+    {"name": "/motion/control/pnc/arm_joint_command",    "group": "robot",        "required": false},
+    {"name": "/ta/service/status/pb_3Aaimdk_2Eprotocol_2ETaServiceStatus", "group": "robot", "required": false},
     {"name": "/motion/control/hand_joint_command",       "group": "robot",        "required": false},
     {"name": "/motion/control/waist_joint_command",      "group": "robot",        "required": false},
     {"name": "/motion/control/neck_joint_command",       "group": "robot",        "required": false},

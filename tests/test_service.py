@@ -20,15 +20,22 @@ class FakeRobot(BaseHTTPRequestHandler):
     state = "Manual"
     refuse = False
     calls = []
+    posts = []                                            # (path, request body)
 
     def log_message(self, *a):
         pass
 
     def do_POST(self):
-        self.rfile.read(int(self.headers.get("Content-Length") or 0))
+        sent = self.rfile.read(int(self.headers.get("Content-Length") or 0))
         cls = FakeRobot
         cls.calls.append(self.path)
+        try:
+            cls.posts.append((self.path, json.loads(sent.decode() or "{}")))
+        except ValueError:
+            cls.posts.append((self.path, None))
         body = {"header": {"code": "0", "msg": ""}}
+        if self.path.endswith("/GetServiceStatus"):
+            body.update(mocap_calibrated=True, head_control_mode="TA_HEAD_CONTROL_MODE_MOCAP_RETARGET")
         if self.path.endswith("/GetSystemState"):
             body.update(cur_state=cls.state, cur_status="SystemStatus_IN_READY")
         elif self.path.endswith("/StartRemoteMotionStream"):
@@ -76,6 +83,8 @@ class TestService(unittest.TestCase):
                      "fh = open(os.path.join(sys.argv[1], 'bag_0.mcap'), 'wb')\n"
                      "while not stop:\n    fh.write(b'x' * 1000); fh.flush(); time.sleep(0.01)\n")
         args.recorder_cmd = lambda out, topics: [sys.executable, fake, out] + topics
+        args.probe_cmd = None                             # no ROS here: the stream check is off
+        args.ta_url = url
         cls.svc = ts.Service(args)
         ts.Handler.svc = cls.svc
         cls.gate = ts.Gate(cls.svc, args)
@@ -329,7 +338,8 @@ class TestService(unittest.TestCase):
     # ---- recording ----
     def recording_settings(self, enabled=True):
         code, _ = self.post("/api/settings", {"data_collection": {
-            "enabled": enabled, "server_url": "", "spool_dir": os.path.join(self.tmp.name, "spool"), "min_free_gb": 1}})
+            "enabled": enabled, "server_url": "", "spool_dir": os.path.join(self.tmp.name, "spool"), "min_free_gb": 1,
+            "require_ready": False}})
         self.assertEqual(code, 200)
 
     def test_recording_buttons(self):
@@ -368,6 +378,49 @@ class TestService(unittest.TestCase):
         self.assertEqual((code, r["settings"]["data_collection"]["hotkeys"]),
                          (200, {"start": "Ctrl+Alt+KeyR", "stop": "F9", "discard": ""}))
         self.post("/api/settings", {"data_collection": {"hotkeys": {"start": "F8", "discard": "F10"}}})
+
+    def test_recording_is_refused_until_ready_and_can_be_forced(self):
+        self.recording_settings(True)
+        self.post("/api/settings", {"data_collection": {"require_ready": True}})
+        code, r = self.post("/api/record/start")
+        self.assertEqual(code, 409)
+        labels = [i["label"] for i in r["not_ready"]]
+        self.assertIn("Robot is in teleoperation mode", labels)
+        self.assertIn("Headset link is live and healthy", labels)
+        self.assertIn("Upload server answers", labels)
+        self.assertIn("Task and operator are filled in", labels)
+        self.assertFalse(self.status()["data"]["recording"])
+        ready = {i["label"]: i["ok"] for i in self.status()["ready"]}
+        self.assertTrue(ready["Robot has free space"])
+        code, r = self.post("/api/record/start", {"force": True})
+        self.assertEqual(code, 200)
+        code, r2 = self.post("/api/record/stop")
+        with open(os.path.join(self.tmp.name, "spool", r["episode"], "episode.json")) as fh:
+            self.assertEqual(json.load(fh)["events"][0]["event"], "started_without_ready_check")
+        hist = self.status()["data"]["history"]
+        self.assertEqual((hist[0]["id"], hist[0]["state"]), (r["episode"], "waiting"))
+        self.post("/api/settings", {"data_collection": {"require_ready": False}})
+
+    def test_head_choice_and_return_to_start_from_the_headset(self):
+        FakeRobot.posts = []
+        FakeRobot.state = "RemoteMotionStream"
+        self.assertTrue(wait_for(lambda: self.status()["robot"]["teleop"]))
+        type(self).sid += 1
+        self.udp.sendto(session.pack(session.HELLO, self.sid, "HEAD", session.HEAD_LOCKED), ("127.0.0.1", self.gate.session_port))
+        self.assertTrue(wait_for(lambda: self.svc.word == "HEAD"))
+        self.assertTrue(wait_for(lambda: any(c[0].endswith("TaService/SetHeadControlMode") for c in FakeRobot.posts), 8))
+        call = [c for c in FakeRobot.posts if c[0].endswith("SetHeadControlMode")][0]
+        self.assertEqual(call[1]["mode"], "TA_HEAD_CONTROL_MODE_STATIC_JOINT_ANGLES")
+        cmd = session.pack(session.COMMAND, self.sid, "HEAD", (session.CMD_RETURN_TO_START << 8) | 7)
+        for _ in range(4):                                  # the headset repeats it: the robot acts once
+            self.udp.sendto(cmd, ("127.0.0.1", self.gate.session_port))
+        self.assertTrue(wait_for(lambda: any(c[0].endswith("TaService/EnterCustomHome") for c in FakeRobot.posts)))
+        time.sleep(0.3)
+        self.assertEqual(len([c for c in FakeRobot.posts if c[0].endswith("EnterCustomHome")]), 1)
+        wrong = session.pack(session.COMMAND, self.sid, "NOPE", (session.CMD_RETURN_TO_START << 8) | 8)
+        self.udp.sendto(wrong, ("127.0.0.1", self.gate.session_port))
+        time.sleep(0.3)
+        self.assertEqual(len([c for c in FakeRobot.posts if c[0].endswith("EnterCustomHome")]), 1)
 
     def test_goodbye_ends_the_episode(self):
         self.recording_settings(True)

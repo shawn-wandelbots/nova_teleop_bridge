@@ -41,6 +41,7 @@ CODEBASE_VERSION = "v2.1"
 CHUNK_SIZE = 1000
 VIDEO_TYPE = "foxglove_msgs/msg/CompressedVideo"
 JOINT_TYPE = "sensor_msgs/msg/JointState"
+JOINT_TYPES = (JOINT_TYPE, "joint_msgs/msg/JointCommand", "joint_msgs/msg/JointState")
 STATE_SUFFIX, COMMAND_SUFFIX = "_joint_state", "_joint_command"
 
 
@@ -130,6 +131,22 @@ def hold_last_good(index, bad):
     return out, int(held.sum()), longest
 
 
+def command_order(state_names, command_names, command_width):
+    """How to read a command so that it lines up with the state's joints.
+
+    Returns column indices into the command, or None when they cannot be matched.  Commands
+    without joint names are taken to be in the state's order if the count is the same."""
+    n = len(state_names)
+    # The A3 Ultra reports "ultra_head_pitch_joint" but is commanded as "head_pitch_joint".
+    state_names = [x.replace("ultra_", "") for x in state_names]
+    command_names = [x.replace("ultra_", "") for x in command_names]
+    if not command_names:
+        return list(range(n)) if command_width == n else None
+    if len(command_names) != command_width or set(command_names) != set(state_names) or len(set(command_names)) != n:
+        return None
+    return [command_names.index(x) for x in state_names]
+
+
 def make_ticks(t_start, t_end, fps):
     n = int(np.floor((t_end - t_start) * fps + 1e-6)) + 1
     return t_start + np.arange(max(n, 0)) / float(fps)
@@ -179,7 +196,7 @@ def read_episode(ep_dir):
         with open(os.path.join(bag_dir, f), "rb") as fh:
             reader = make_reader(fh, decoder_factories=[DecoderFactory()])
             wanted = [c.topic for c in reader.get_summary().channels.values()
-                      if reader.get_summary().schemas[c.schema_id].name in (VIDEO_TYPE, JOINT_TYPE)]
+                      if reader.get_summary().schemas[c.schema_id].name in (VIDEO_TYPE,) + JOINT_TYPES]
             for schema, channel, message, msg in reader.iter_decoded_messages(topics=wanted):
                 log = message.log_time * 1e-9
                 if schema.name == VIDEO_TYPE:
@@ -188,15 +205,19 @@ def read_episode(ep_dir):
                     v["log"].append(log)
                     v["data"].append(bytes(msg.data))
                 else:
-                    j = joints.setdefault(channel.topic, {"stamp": [], "log": [], "names": list(msg.name),
+                    names = list(getattr(msg, "name", None) or getattr(msg, "names", None) or [])
+                    pos = list(getattr(msg, "position", None) or getattr(msg, "positions", None) or [])
+                    j = joints.setdefault(channel.topic, {"stamp": [], "log": [], "names": names, "width": len(pos),
                                                           "position": [], "velocity": [], "effort": []})
-                    if list(msg.name) != j["names"]:
+                    if names != j["names"] or len(pos) != j["width"]:
                         raise Skip("joint names change inside %s" % channel.topic)
-                    n = len(j["names"])
-                    j["stamp"].append(msg.header.stamp.sec + msg.header.stamp.nanosec * 1e-9)
+                    n = j["width"]
+                    stamp = getattr(getattr(msg, "header", None), "stamp", None)
+                    j["stamp"].append(stamp.sec + stamp.nanosec * 1e-9 if stamp is not None else 0.0)
                     j["log"].append(log)
-                    for k in ("position", "velocity", "effort"):
-                        vals = list(getattr(msg, k))
+                    j["position"].append(pos)
+                    for k in ("velocity", "effort"):
+                        vals = list(getattr(msg, k, None) or [])
                         j[k].append(vals if len(vals) == n else [float("nan")] * n)
     return info, videos, joints
 
@@ -238,6 +259,14 @@ def align_episode(videos, joints, fps, state_groups, cameras=None, max_held_s=1.
         raise Skip("no joint state recorded for: %s" % ", ".join(missing))
 
     t_start = max([c["t"][0] for c in cams.values()] + [states[g]["t"][0] for g in state_groups])
+    # The recorder finds the command streams a moment after the others.  Rows before the first
+    # command would have no real action, so the episode starts when the commands do.
+    first_message = min([c["t_first_message"] for c in cams.values()])
+    late = [commands[g]["t"][0] for g in state_groups if g in commands
+            and command_order(states[g]["names"], commands[g]["names"], commands[g]["position"].shape[1]) is not None]
+    late = [t for t in late if t - first_message < 5.0]
+    if late:
+        t_start = max(t_start, max(late))
     t_end = min([c["t"][-1] for c in cams.values()] + [states[g]["t"][-1] for g in state_groups])
     ticks = make_ticks(t_start, t_end, fps)
     if len(ticks) < 2:
@@ -264,8 +293,9 @@ def align_episode(videos, joints, fps, state_groups, cameras=None, max_held_s=1.
     first = min(c["t_first_message"] for c in cams.values())
     slow = max(cams, key=lambda k: cams[k]["t"][0])
     if t_start - first > 1.5:
-        notes.append("%.1f s at the start are not in the dataset: %s delivered its first complete picture "
-                     "only then" % (t_start - first, slow))
+        why = "%s delivered its first complete picture only then" % slow if cams[slow]["t"][0] >= t_start - 1e-6 \
+            else "the recorder received the first commands only then"
+        notes.append("%.1f s at the start are not in the dataset: %s" % (t_start - first, why))
 
     names, cols = [], {"position": [], "velocity": [], "effort": []}
     action_cols, action_source = [], {}
@@ -276,9 +306,13 @@ def align_episode(videos, joints, fps, state_groups, cameras=None, max_held_s=1.
         for k in cols:
             cols[k].append(s[k][idx])
         c = commands.get(g)
-        if c is not None and c["names"] == s["names"] and c["t"][0] <= ticks[-1]:
+        order = command_order(s["names"], c["names"], c["position"].shape[1]) if c is not None else None
+        if c is not None and order is None:
+            notes.append("%s: the recorded commands do not fit the joints (%d values, names %s)"
+                         % (g, c["position"].shape[1], "given" if c["names"] else "missing"))
+        if c is not None and order is not None and c["t"][0] <= ticks[-1]:
             cidx = hold_indices(c["t"], ticks)
-            a = c["position"][cidx].copy()
+            a = c["position"][cidx][:, order].copy()
             early = ticks < c["t"][0]                 # rows before the first command: hold the state
             a[early] = s["position"][idx][early]
             action_cols.append(a)

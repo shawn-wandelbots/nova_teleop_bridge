@@ -93,6 +93,9 @@ class Base(unittest.TestCase):
         time.sleep(seconds)
         return ep, d.stop()
 
+    def spool_dirs(self):
+        return [n for n in os.listdir(self.settings["spool_dir"]) if n != "history.jsonl"]
+
     def server_dir(self, ep):
         return os.path.join(self.server_root, "episodes", ep)
 
@@ -139,7 +142,7 @@ class TestRecording(Base):
         self.settings["min_free_gb"] = 10 ** 9
         with self.assertRaisesRegex(RuntimeError, "not enough free space"):
             d.start()
-        self.assertEqual(os.listdir(self.settings["spool_dir"]), [])
+        self.assertEqual(self.spool_dirs(), [])
 
     def test_stops_by_itself_when_the_spool_limit_is_reached(self):
         d = self.make()
@@ -268,14 +271,14 @@ class TestDelete(Base):
         self.assertEqual(d.discard(), {"id": ep, "where": "recording"})
         self.assertFalse(d.recording())
         time.sleep(0.4)
-        self.assertEqual(os.listdir(self.settings["spool_dir"]), [])
+        self.assertEqual(self.spool_dirs(), [])
         self.assertFalse(os.path.exists(self.server_dir(ep)))
 
     def test_delete_last_episode_before_upload(self):
         d = self.make()                                   # no server set: the episode waits on the robot
         ep, _ = self.record(d)
         self.assertEqual(d.discard(), {"id": ep, "where": "robot"})
-        self.assertEqual(os.listdir(self.settings["spool_dir"]), [])
+        self.assertEqual(self.spool_dirs(), [])
         self.assertTrue(d.status()["last_episode"]["discarded"])
 
     def test_delete_last_episode_after_upload_moves_it_aside_on_the_server(self):
@@ -297,7 +300,7 @@ class TestDelete(Base):
         self.assertEqual(d.discard()["id"], second)
         with self.assertRaisesRegex(RuntimeError, "no episode"):
             d.discard()                                   # pressing twice must not eat the one before
-        self.assertEqual(os.listdir(self.settings["spool_dir"]), [first])
+        self.assertEqual(self.spool_dirs(), [first])
 
     def test_server_unreachable_keeps_the_delete_pending(self):
         self.settings["server_url"] = self.url

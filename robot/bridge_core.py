@@ -49,7 +49,13 @@ class BridgeCore:
     """Feed datagrams with :meth:`handle`, call :meth:`tick` regularly for the watchdog."""
 
     def __init__(self, config: dict, limits: Optional[Limits] = None, sender_ip: Optional[str] = None,
-                 wall_clock_ns=time.time_ns, log=None, robot_frame: bool = False):
+                 wall_clock_ns=time.time_ns, log=None, robot_frame: bool = False, freeze_arm: str = "none"):
+        if freeze_arm not in ("none", "left", "right"):
+            raise ValueError("freeze_arm must be none, left or right")
+        # A frozen arm's grip is passed on as released, whatever the operator does.  This only
+        # ever takes control away; nothing is invented.  The finger trigger is left alone, so a
+        # hand that holds something does not open.
+        self.freeze_arm = freeze_arm
         self.limits = limits or Limits()
         self.transform = FrameTransform.from_config(config)
         c = config.get("controllers", {})
@@ -324,10 +330,12 @@ class BridgeCore:
                 p, q = tf(poses[c.code])
                 if self.origin_mode == "body":
                     p = body_pos[22 if c.code == self.left_code else 23]
+                side = "left" if c.code == self.left_code else "right"
+                grip = 0.0 if side == self.freeze_arm else c.hand_trig
                 devices.append(a3_proto.DeviceInput(
                     device_type=a3_proto.DEVICE_LEFT if c.code == self.left_code else a3_proto.DEVICE_RIGHT,
                     axis_click=c.axis_click, axis_x=c.axis_x, axis_y=c.axis_y, index_trig=c.index_trig,
-                    hand_trig=c.hand_trig, key_one=c.key_one, key_two=c.key_two, pos=p, quat=q))
+                    hand_trig=grip, key_one=c.key_one, key_two=c.key_two, pos=p, quat=q))
             devices.sort(key=lambda d: d.device_type)
             p, q = tf(f.head)
             if self.origin_mode == "body":

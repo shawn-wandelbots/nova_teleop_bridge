@@ -100,6 +100,19 @@ ul.how { margin: 0; padding-left: 18px; color: var(--text-muted); }
 ul.how b { color: var(--text); font-weight: 600; }
 #toast { position: fixed; left: 50%; bottom: 20px; transform: translateX(-50%); background: var(--bg-deep);
   border: 1px solid var(--divider); border-radius: 10px; padding: 10px 16px; display: none; max-width: 90vw; }
+  #recbar { position: fixed; top: 0; left: 0; right: 0; z-index: 50; background: #DC2626; color: #fff; text-align: center;
+            font-weight: 700; letter-spacing: .04em; padding: 10px 16px; font-size: 18px; box-shadow: 0 2px 12px rgba(0,0,0,.5); }
+  #recbar .dot { display: inline-block; width: 12px; height: 12px; border-radius: 50%; background: #fff; margin-right: 10px; animation: blink 1s infinite; }
+  @keyframes blink { 50% { opacity: .2; } }
+  body.rec { padding-top: 46px; }
+  .checks { list-style: none; padding: 0; margin: 14px 0 0; }
+  .checks li { padding: 4px 0; color: var(--text-muted); }
+  .checks li b { color: var(--text); font-weight: 600; }
+  .checks .ok::before { content: "✓ "; color: #22C55E; font-weight: 700; }
+  .checks .no::before { content: "✕ "; color: #F87171; font-weight: 700; }
+  table.eps { width: 100%; border-collapse: collapse; margin-top: 10px; font-size: 14px; }
+  table.eps th, table.eps td { text-align: left; padding: 6px 8px; border-bottom: 1px solid var(--divider); }
+  table.eps th { color: var(--text-muted); font-weight: 500; }
 </style>
 </head>
 <body>
@@ -214,6 +227,12 @@ ul.how b { color: var(--text); font-weight: 600; }
     </div>
     <div id="rec-note"></div>
     <p id="rec-keys" style="color:var(--text-muted);margin:12px 0 0"></p>
+    <h3 style="margin:18px 0 0">Ready to record? <button id="b-rec-force" style="margin-left:10px" hidden>Record anyway</button></h3>
+    <ul class="checks" id="rec-checks"></ul>
+    <h3 style="margin:18px 0 0">Episodes</h3>
+    <p id="rec-where" style="color:var(--text-muted);margin:6px 0 0"></p>
+    <table class="eps"><thead><tr><th>Started</th><th>Task</th><th>Length</th><th>Size</th><th>Where it is now</th></tr></thead>
+      <tbody id="rec-eps"><tr><td colspan="5">None yet.</td></tr></tbody></table>
     <details><summary>What is recorded</summary><pre id="rec-topics">–</pre></details>
   </section>
 
@@ -236,6 +255,11 @@ ul.how b { color: var(--text); font-weight: 600; }
           <input type="number" id="i-port" min="1024" max="65535"></div>
         <div><label>When the connection is closed in the headset</label>
           <label class="check"><input type="checkbox" id="c-leave"> Leave teleoperation mode automatically</label></div>
+        <div><label for="i-freeze">Keep one arm still (applies the next time you go live)</label>
+          <select id="i-freeze"><option value="none">No, both arms follow</option>
+            <option value="left">Left arm stays still</option><option value="right">Right arm stays still</option></select></div>
+        <div><label>Robot head</label>
+          <div id="head-info" style="color:var(--text-muted);padding-top:8px">Chosen in the headset app.</div></div>
       </div>
 
       <hr>
@@ -244,7 +268,8 @@ ul.how b { color: var(--text); font-weight: 600; }
         happens on the server. Depth is not recorded: the robot's built-in depth pictures cannot be read on this computer.</p>
       <div class="form">
         <div><label>&nbsp;</label>
-          <label class="check"><input type="checkbox" id="c-dc-on"> Allow recording</label></div>
+          <label class="check"><input type="checkbox" id="c-dc-on"> Allow recording</label>
+          <label class="check"><input type="checkbox" id="c-ready"> Only start when every check passes</label></div>
         <div><label for="i-task">Task name</label><input type="text" id="i-task" maxlength="200" placeholder="e.g. pick up the cup"></div>
         <div><label for="i-operator">Operator</label><input type="text" id="i-operator" maxlength="100"></div>
         <div><label for="i-server">Upload server address</label><input type="text" id="i-server" placeholder="http://server:8095"></div>
@@ -274,6 +299,7 @@ ul.how b { color: var(--text); font-weight: 600; }
     </form>
   </section>
 </main>
+<div id="recbar" hidden role="status"><span class="dot"></span><span id="recbar-text">RECORDING</span></div>
 <div id="toast" role="status"></div>
 
 <script>
@@ -362,6 +388,7 @@ function render(s) {
   $("bridge-log").textContent = (b.log && b.log.length) ? b.log.join("\n") : "–";
 
   renderData(s.data, s.settings.data_collection);
+  renderReady(s);
   if (!settingsLoaded) { fillSettings(s.settings); settingsLoaded = true; }
 
 }
@@ -381,16 +408,18 @@ function beep(kind) {
     }
   } catch (e) { /* no sound available */ }
 }
-async function recAction(kind) {
+async function recAction(kind, force) {
   if (!last || !last.data || $("app").hidden) return;
   const d = last.data;
   if (kind === "start" && d.recording) return beep("error");
   if (kind === "stop" && !d.recording) return beep("error");
   ownAction = true;
-  const j = await post("/api/record/" + kind);
+  const j = await post("/api/record/" + kind, kind === "start" && force ? { force: true } : {});
   if (!j) { ownAction = false; return beep("error"); }
   beep(kind);
-  if (kind === "discard") toast("Episode " + j.episode.id + " deleted.");
+  if (kind === "discard") toast("Episode deleted.");
+  if (kind === "start") toast("Recording started.");
+  if (kind === "stop") toast("Episode kept: " + fmtTime(j.episode.duration_s) + ", " + mb(j.episode.bytes) + ". Uploading…");
 }
 function keyName(ev) {
   if (["Control", "Alt", "Shift", "Meta"].includes(ev.key)) return "";
@@ -413,6 +442,55 @@ window.addEventListener("keydown", ev => {
   if (typing && !/^F\d+$/.test(ev.code) && !ev.ctrlKey && !ev.altKey && !ev.metaKey) return;
   for (const kind of ["start", "stop", "discard"]) if (hk[kind] && hk[kind] === k) { ev.preventDefault(); recAction(kind); return; }
 });
+
+const headNames = { TA_HEAD_CONTROL_MODE_MOCAP_RETARGET: "follows the operator's head", TA_HEAD_CONTROL_MODE_FOLLOW_HAND: "follows the hands",
+                    TA_HEAD_CONTROL_MODE_STATIC_JOINT_ANGLES: "locked straight ahead" };
+const whereNames = { recording: "Recording now", waiting: "On the robot, waiting for upload", uploading: "Uploading", stored: "Stored on the server", deleted: "Deleted" };
+let seenStored = null;
+function renderReady(s) {
+  const d = s.data, ul = $("rec-checks"); ul.innerHTML = "";
+  let allOk = true;
+  for (const it of s.ready) {
+    const li = document.createElement("li"); li.className = it.ok ? "ok" : "no";
+    const b = document.createElement("b"); b.textContent = it.label; li.appendChild(b);
+    if (it.detail) li.appendChild(document.createTextNode(" — " + it.detail));
+    ul.appendChild(li); if (!it.ok) allOk = false;
+  }
+  $("b-rec-force").hidden = allOk || d.recording || !d.enabled || !s.settings.data_collection.require_ready;
+  // recording bar and tab title
+  $("recbar").hidden = !d.recording; document.body.classList.toggle("rec", d.recording);
+  if (d.recording) {
+    $("recbar-text").textContent = "RECORDING  " + fmtTime(d.episode.seconds) + "  ·  " + mb(d.episode.bytes) + (s.settings.data_collection.task ? "  ·  " + s.settings.data_collection.task : "");
+    document.title = "● REC " + fmtTime(d.episode.seconds) + " – Nova Teleop";
+  } else document.title = "Nova Teleop";
+  // episode list
+  const tb = $("rec-eps"); tb.innerHTML = "";
+  for (const h of d.history) {
+    const tr = document.createElement("tr");
+    const cells = [h.start_unix ? new Date(h.start_unix * 1000).toLocaleTimeString() : h.id, h.task || "–",
+                   h.duration_s != null ? fmtTime(h.duration_s) : "…", h.bytes ? mb(h.bytes) : "–",
+                   (whereNames[h.state] || h.state || "–") + (h.warnings && h.warnings.length ? " (with warnings)" : "")];
+    for (const c of cells) { const td = document.createElement("td"); td.textContent = c; tr.appendChild(td); }
+    if (h.warnings && h.warnings.length) tr.title = h.warnings.join("; ");
+    tb.appendChild(tr);
+  }
+  if (!d.history.length) tb.innerHTML = '<tr><td colspan="5">None yet.</td></tr>';
+  const url = s.settings.data_collection.server_url, w = $("rec-where"); w.textContent = "";
+  if (url) {
+    w.appendChild(document.createTextNode("Stored episodes go to "));
+    const a = document.createElement("a"); a.href = url + "/"; a.target = "_blank"; a.rel = "noopener"; a.textContent = url; a.style.color = "var(--primary, #8E56FC)";
+    w.appendChild(a);
+    w.appendChild(document.createTextNode((s.server.root ? ", folder " + s.server.root + "/episodes" : "") + ". Open the link to look at them."));
+  } else w.textContent = "No upload server is set: episodes stay on the robot in " + s.settings.data_collection.spool_dir + ".";
+  const newest = d.history.find(h => h.state === "stored");
+  if (newest && seenStored !== null && seenStored !== newest.id) toast("Episode from " + new Date(newest.start_unix * 1000).toLocaleTimeString() + " is stored on the server.");
+  seenStored = newest ? newest.id : "";
+  // head
+  const cur = s.ta && s.ta.head_control_mode;
+  $("head-info").textContent = (s.head.wanted ? "Chosen in the headset app: " + headNames[s.head.wanted] + "." : "Not chosen in the headset app yet (robot default: follows the operator).")
+    + (cur ? " Robot reports: " + (headNames[cur] || cur) + "." : "") + (s.head.note ? " Problem: " + s.head.note : "");
+}
+function fmtTime(sec) { sec = Math.round(sec); return Math.floor(sec / 60) + ":" + String(sec % 60).padStart(2, "0"); }
 
 function mb(n) { return n >= 1e9 ? (n / 1e9).toFixed(2) + " GB" : (n / 1e6).toFixed(1) + " MB"; }
 function renderData(d, set) {
@@ -446,6 +524,7 @@ function fillSettings(s) {
   const d = s.data_collection;
   $("i-sender").value = s.bridge.sender_ip; $("i-port").value = s.bridge.port;
   $("c-leave").checked = s.session.leave_teleop_on_disconnect;
+  $("i-freeze").value = s.teleop.freeze_arm; $("c-ready").checked = d.require_ready;
 
   $("i-task").value = d.task; $("i-operator").value = d.operator; $("i-server").value = d.server_url;
   $("i-token").value = d.server_token; $("i-spool").value = d.max_spool_gb; $("i-minfree").value = d.min_free_gb;
@@ -502,6 +581,7 @@ $("b-bridge-live").onclick = () => {
 $("b-bridge-stop").onclick = () => post("/api/bridge/stop");
 $("b-rec-start").onclick = () => recAction("start");
 $("b-rec-stop").onclick = () => recAction("stop");
+$("b-rec-force").onclick = () => { if (confirm("Record although not every check passes?")) recAction("start", true); };
 $("b-rec-discard").onclick = () => {
   if (confirm(last.data.recording ? "Delete the episode being recorded?" : "Delete the last episode?")) recAction("discard");
 };
@@ -510,9 +590,10 @@ $("f-settings").onsubmit = async ev => {
   const body = {
     bridge: { sender_ip: $("i-sender").value.trim(), port: Number($("i-port").value) },
     session: { leave_teleop_on_disconnect: $("c-leave").checked },
+    teleop: { freeze_arm: $("i-freeze").value },
     data_collection: {
       task: $("i-task").value.trim(), operator: $("i-operator").value.trim(), server_url: $("i-server").value.trim(),
-      enabled: $("c-dc-on").checked, server_token: $("i-token").value,
+      enabled: $("c-dc-on").checked, require_ready: $("c-ready").checked, server_token: $("i-token").value,
       max_spool_gb: Number($("i-spool").value), min_free_gb: Number($("i-minfree").value),
       keep_local_copy: $("c-keep").checked,
       cameras: { chest: $("c-chest").checked, waist: $("c-waist").checked, armpit_right: $("c-armpit").checked,

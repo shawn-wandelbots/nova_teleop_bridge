@@ -98,8 +98,9 @@ sequenceDiagram
 
 | You do | The robot does |
 |---|---|
-| Press **X + Y + A + B** together, then release | Calibrates to your pose |
+| Stand like the robot stands, face the way it faces, press **X + Y + A + B** together, then release | Calibrates to your pose |
 | **Hold both grips** | Follows your arms. Let go and it pauses |
+| **No sensors (arms only):** after calibrating press **X once**, then hold the left or right grip | Only that arm follows. The control page shows "incremental mode: ON" |
 | **Click both thumbsticks** | Emergency stop |
 | Nothing arrives for 2 seconds | Pauses by itself and wants a new calibration |
 
@@ -459,7 +460,8 @@ recommended path.
 2. Connect in the headset, unlock the page. All three computers green, then
    **Start teleoperation mode**.
 3. Check the stream is healthy at about 100 frames a second (the link starts in test mode).
-4. **Go live**. Calibrate. Hold both grips briefly and watch one small movement.
+4. **Go live**. Calibrate. Hold both grips briefly (No sensors: press X once, then hold one grip)
+   and watch one small movement.
 5. Release the grips. Then **Leave teleoperation mode**.
 
 For an even more careful first step, `tools/static_pose_test.py` sends a fixed pose and moves

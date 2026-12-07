@@ -200,8 +200,9 @@ ul.how b { color: var(--text); font-weight: 600; }
       <div class="body">
         <h3>Take control with the controllers</h3>
         <ul class="how">
-          <li><b>X + Y + A + B together, then release</b> — calibrate (stand in the robot's pose first).</li>
-          <li><b>Hold both grips</b> — the robot follows your arms. Let go and it pauses.</li>
+          <li><b>X + Y + A + B together, then release</b> — calibrate. Stand like the robot stands and face the same way it faces.</li>
+          <li id="how-x" hidden><b>Then press X once</b> — incremental mode: each arm follows only while its own grip is held.</li>
+          <li id="how-grip"><b>Hold both grips</b> — the robot follows your arms. Let go and it pauses.</li>
           <li><b>Click both thumbsticks</b> — emergency stop.</li>
           <li>If the headset stream stops for 2 seconds the robot pauses by itself and asks for a new calibration.</li>
         </ul>
@@ -309,7 +310,7 @@ ul.how b { color: var(--text); font-weight: 600; }
 <script>
 "use strict";
 const $ = id => document.getElementById(id);
-let last = null, settingsLoaded = false, failures = 0;
+let last = null, settingsLoaded = false, failures = 0, armsOnly = false;
 
 function pill(el, text, cls) { el.textContent = text; el.className = "pill" + (cls ? " " + cls : ""); }
 function note(el, text, cls) {
@@ -493,8 +494,12 @@ function renderReady(s) {
   // arms only
   const arms = s.settings.teleop.body === "arms_only", inc = s.ta && s.ta.incremental_mode_active;
   $("body-info").textContent = !arms ? "" : "The robot is told the body stands still; only the arms follow, from the controllers. "
-    + "Stand facing the way the robot should treat as forward, press X + Y + A + B, then press X once to switch the robot to incremental mode: an arm then moves only while its grip is held firmly."
+    + "Stand like the robot stands and face the same way it faces, press X + Y + A + B, then press X once to switch the robot to incremental mode: an arm then moves only while its grip is held firmly."
     + (s.ta && "incremental_mode_active" in s.ta ? " Robot reports incremental mode: " + (inc ? "ON." : "OFF, press X.") : "");
+  armsOnly = arms;
+  $("how-x").hidden = !arms;
+  $("how-grip").innerHTML = arms ? "<b>Hold the left or right grip</b> — that arm follows. Let go and it pauses."
+                                 : "<b>Hold both grips</b> — the robot follows your arms. Let go and it pauses.";
   // head
   const cur = s.ta && s.ta.head_control_mode;
   $("head-info").textContent = (s.head.wanted ? "Chosen in the headset app: " + headNames[s.head.wanted] + "." : "Not chosen in the headset app yet (robot default: follows the operator).")
@@ -585,7 +590,9 @@ $("b-teleop-start").onclick = () => {
 };
 $("b-teleop-stop").onclick = () => { if (confirm("Leave teleoperation mode? The headset link is stopped first.")) post("/api/teleop/stop"); };
 $("b-bridge-live").onclick = () => {
-  if (confirm("Start the headset link LIVE?\n\nThe robot will follow the operator once they calibrate and hold both grips. Keep the emergency stop within reach."))
+  const how = armsOnly ? "calibrate (X + Y + A + B), press X once, then hold a grip: that arm follows"
+                       : "calibrate (X + Y + A + B) and hold both grips";
+  if (confirm("Start the headset link LIVE?\n\nThe robot will follow the operator once they " + how + ". Keep the emergency stop within reach."))
     post("/api/bridge/start", { mode: "live" });
 };
 $("b-bridge-stop").onclick = () => post("/api/bridge/stop");

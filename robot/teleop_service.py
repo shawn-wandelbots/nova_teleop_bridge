@@ -28,6 +28,7 @@ from __future__ import annotations
 import argparse
 import hmac
 import json
+import math
 import os
 import re
 import secrets
@@ -191,6 +192,9 @@ class Service:
         self.ta = {}                  # what the robot's teleop program reports (only in teleop mode)
         self.head_wanted = sess.HEAD_UNSET      # chosen in the headset app
         self.head_note = ""
+        self.head_tilt_deg = 0                  # chosen in the headset app, used in the locked head mode
+        self._tilt_dirty = False
+        self._headset_arms_only = None
         self._head_tried = 0.0
         self.home = {"t": 0.0, "result": "", "counter": None}
         self.server_health = {"t": 0.0, "ok": None, "detail": ""}
@@ -333,10 +337,15 @@ class Service:
         d = self.settings["data_collection"]
         # the head mode chosen in the headset is applied whenever the robot reports another one
         want = HEAD_MODES.get(self.head_wanted)
-        if want and ta and ta.get("head_control_mode") != want and now - self._head_tried > 4.0:
+        locked = self.head_wanted == sess.HEAD_LOCKED
+        if want and ta and (ta.get("head_control_mode") != want or (locked and self._tilt_dirty)) \
+                and now - self._head_tried > 4.0:
             self._head_tried = now
-            self.head_note = self._ta_call("SetHeadControlMode", {"mode": want, "yaw_rad": 0.0, "pitch_rad": 0.0})
-            log("head control -> %s: %s" % (want, self.head_note or "ok"))
+            pitch = math.radians(self.head_tilt_deg) if locked else 0.0
+            self.head_note = self._ta_call("SetHeadControlMode", {"mode": want, "yaw_rad": 0.0, "pitch_rad": pitch})
+            if not self.head_note:
+                self._tilt_dirty = False
+            log("head control -> %s (pitch %.0f deg): %s" % (want, math.degrees(pitch), self.head_note or "ok"))
         if d["server_url"] and now - self.server_health["t"] > 10.0:
             try:
                 h = self.data._request(d, "GET", "/api/health", timeout=3)
@@ -365,6 +374,33 @@ class Service:
         if mode != sess.HEAD_UNSET and mode != self.head_wanted:
             self.head_wanted, self._head_tried = mode, 0.0
             log("headset asks for head control: %s" % HEAD_MODES.get(mode))
+
+    def set_options(self, tilt_deg, arms_only, session=None):
+        """The headset's options (kind 4), sent with every hello: act only on a change.
+
+        The body source is taken from the headset once per headset session (and again if the
+        headset's choice changes), so a change made on the control page is not undone every
+        second.  It is never switched while the link is live: the running bridge would not
+        follow, and the arms must not change source mid-motion.  It is then taken up later."""
+        if tilt_deg != self.head_tilt_deg:
+            self.head_tilt_deg, self._head_tried, self._tilt_dirty = tilt_deg, 0.0, True
+            log("headset asks for head tilt %d deg" % tilt_deg)
+        choice = (session, bool(arms_only))
+        if choice == self._headset_arms_only:
+            return
+        want = "arms_only" if arms_only else "trackers"
+        if want != self.settings["teleop"]["body"]:
+            if self.bridge_running() and self.bridge_mode == "live":
+                return                              # not now; asked again with the next options datagram
+            log("headset asks for body source: %s" % want)
+
+            def save():
+                try:
+                    self.save_settings({"teleop": {"body": want}})
+                except (ValueError, OSError) as e:
+                    log("could not change the body source: %s" % e)
+            threading.Thread(target=save, daemon=True).start()   # may restart the test-mode bridge: not in the gate
+        self._headset_arms_only = choice
 
     def return_to_start(self, counter):
         """The operator pressed 'return to start' in the headset.  Once per counter value."""
@@ -797,6 +833,9 @@ class Gate:
             self.resumable = False
             self._open(word, "headset %s connected" % ip)
             self.svc.set_head_wanted(arg & 0xFF)
+        elif kind == sess.OPTIONS:
+            if self.peer == (ip, sid) and word == self.svc.word:
+                self.svc.set_options(*sess.parse_options(arg), session=sid)
         elif kind == sess.COMMAND:
             if self.peer == (ip, sid) and word == self.svc.word and arg >> 8 == sess.CMD_RETURN_TO_START:
                 threading.Thread(target=self.svc.return_to_start, args=(arg & 0xFF,), daemon=True).start()

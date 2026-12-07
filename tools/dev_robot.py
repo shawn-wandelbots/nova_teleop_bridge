@@ -214,9 +214,10 @@ def console(dev, svc, gate, stop):
             with dev.lock:
                 dev.new_ip = parts[1]
         elif cmd == "status":
-            log("address %s | page %s | word %s | bridge %s | robot state %s | vanished %s | stalled %s | refuse %s" % (
-                dev.ip, "open" if gate.page_open() else "closed", svc.word, svc.bridge_mode, FakeRobot.state,
-                dev.vanished, dev.stalled, FakeRobot.refuse))
+            log("address %s | page %s | word %s | bridge %s | robot state %s | vanished %s | stalled %s | refuse %s"
+                " | head tilt %d deg | body %s" % (
+                    dev.ip, "open" if gate.page_open() else "closed", svc.word, svc.bridge_mode, FakeRobot.state,
+                    dev.vanished, dev.stalled, FakeRobot.refuse, svc.head_tilt_deg, svc.settings["teleop"]["body"]))
         elif cmd in ("quit", "exit"):
             stop()
             return

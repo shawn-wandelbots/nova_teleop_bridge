@@ -6,13 +6,16 @@ One fixed 20-byte UDP datagram, little-endian:
     4s  magic    b"NTC1"
     B   version  1
     B   kind     1 = hello (sent about once a second while connected), 2 = goodbye,
-                 3 = command (sent several times; the robot acts once per counter value)
+                 3 = command (sent several times; the robot acts once per counter value),
+                 4 = options (sent with every hello; older robots ignore this kind)
     H   arg      hello:   low byte = how the robot's head is controlled
                           (0 = not chosen, 1 = follows the operator's head,
                            2 = follows the hands, 3 = locked straight ahead)
                  command: high byte = command (1 = return to the start position),
                           low byte = counter, changed for every new press
                  goodbye: 0
+                 options: low byte = head tilt in degrees + 64 (so -30..60 is sent as 34..124),
+                          high byte bit 0 = "no sensors" (arms only, no motion trackers)
     I   session  random number chosen by the headset for this connection
     4s  word     four capital letters A-Z shown to the operator in the headset
     I   crc32    of the 16 bytes before it
@@ -24,7 +27,8 @@ import zlib
 
 MAGIC = b"NTC1"
 VERSION = 1
-HELLO, BYE, COMMAND = 1, 2, 3
+HELLO, BYE, COMMAND, OPTIONS = 1, 2, 3, 4
+TILT_BIAS, MIN_TILT_DEG, MAX_TILT_DEG = 64, -30, 60
 HEAD_UNSET, HEAD_OPERATOR, HEAD_HANDS, HEAD_LOCKED = 0, 1, 2, 3
 CMD_RETURN_TO_START = 1
 DEFAULT_PORT = 39502
@@ -40,6 +44,17 @@ def pack(kind: int, session: int, word: str, arg: int = 0) -> bytes:
     return body + struct.pack("<I", zlib.crc32(body) & 0xFFFFFFFF)
 
 
+def pack_options(session: int, word: str, tilt_deg: int, arms_only: bool) -> bytes:
+    if not MIN_TILT_DEG <= tilt_deg <= MAX_TILT_DEG:
+        raise ValueError("tilt out of range")
+    return pack(OPTIONS, session, word, (int(bool(arms_only)) << 8) | (tilt_deg + TILT_BIAS))
+
+
+def parse_options(arg: int):
+    """-> (tilt_deg, arms_only) from the arg of a valid options datagram."""
+    return (arg & 0xFF) - TILT_BIAS, bool(arg >> 8 & 1)
+
+
 def unpack(data: bytes):
     """-> (kind, session, word). Raises ValueError for anything that is not a valid datagram."""
     return unpack_ex(data)[:3]
@@ -50,10 +65,11 @@ def unpack_ex(data: bytes):
     if len(data) != SIZE:
         raise ValueError("bad length")
     magic, version, kind, arg, session, word, crc = _S.unpack(data)
-    if magic != MAGIC or version != VERSION or kind not in (HELLO, BYE, COMMAND):
+    if magic != MAGIC or version != VERSION or kind not in (HELLO, BYE, COMMAND, OPTIONS):
         raise ValueError("bad header")
     if (kind == BYE and arg != 0) or (kind == HELLO and arg > HEAD_LOCKED) \
-            or (kind == COMMAND and arg >> 8 != CMD_RETURN_TO_START):
+            or (kind == COMMAND and arg >> 8 != CMD_RETURN_TO_START) \
+            or (kind == OPTIONS and (arg >> 8 > 1 or not MIN_TILT_DEG <= (arg & 0xFF) - TILT_BIAS <= MAX_TILT_DEG)):
         raise ValueError("bad argument")
     if crc != zlib.crc32(data[:-4]) & 0xFFFFFFFF:
         raise ValueError("bad crc")

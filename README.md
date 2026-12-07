@@ -332,6 +332,7 @@ Arm, waist and neck values are in radians; the hand values are the hand motors' 
 | Option | Where | What it does |
 |---|---|---|
 | Robot head | Headset app, setup screen | Follows the operator's head, follows the hands, or stays locked straight ahead. Uses the robot's own head control modes |
+| Head tilt, no sensors | Headset app, setup screen | In "Set position" the head is held at the chosen tilt (the robot gets it as the head pitch). "No sensors" switches Arms only on. Both go to the robot in a separate small message (NTC1 kind 4) that older robot code ignores |
 | Return to start | Left controller: hold the menu button for one second | Asks the robot's teleop program to move back to its home pose |
 | Keep one arm still | Control page, Settings | The bridge passes that arm's grip on as released, so the robot does not move it. The finger trigger still works |
 

@@ -72,6 +72,20 @@ class TestDevRobot(unittest.TestCase):
         s.sendto(session.pack(session.HELLO, sid, word), ("127.0.0.1", self.gate.session_port))
         s.close()
 
+    def test_options_set_tilt_and_arms_only_only_for_the_connected_headset(self):
+        time.sleep(5.5)                                       # an earlier test's headset must have gone quiet
+        self.hello(1234, "ROCK", src_ip="127.0.0.4")
+        time.sleep(0.8)
+        self.assertEqual(self.svc.word, "ROCK")
+        c = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        c.bind(("127.0.0.4", 0))
+        c.sendto(session.pack_options(1234, "ROCK", 25, True), ("127.0.0.1", self.gate.session_port))
+        c.sendto(session.pack_options(1234, "WOLF", -10, False), ("127.0.0.1", self.gate.session_port))   # wrong word
+        time.sleep(0.8)
+        c.close()
+        self.assertEqual(self.svc.head_tilt_deg, 25)
+        self.assertEqual(self.svc.settings["teleop"]["body"], "arms_only")
+
     def test_answers_as_dev(self):
         info = probe(self.disco.port)
         self.assertEqual((info["model"], info["robot_id"], info["mode"]), ("DEV", "dev0", "dry-run"))

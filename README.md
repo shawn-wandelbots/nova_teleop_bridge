@@ -47,6 +47,33 @@ In plain words:
 4. The **control page** is a small website on the robot. You use it to switch the robot into
    teleoperation mode and to start the bridge.
 
+## Trying it without a robot (DEV robot)
+
+You can test the whole headset process on a normal PC. No robot is needed.
+
+```
+python3 tools/dev_robot.py
+```
+
+The PC now answers the headset's network search as a robot called **DEV**. It runs the real
+control page and the real data port; only the robot itself is a stand-in. It can not reach a real
+robot: all robot addresses are fixed to this PC.
+
+Put the headset and the PC on the same Wi-Fi, open the app, pick "DEV" in the list and start.
+The app shows "DEV: no robot connected". Type a command in the terminal to act out a problem:
+
+| Command | What happens |
+|---|---|
+| `vanish` / `appear` | the robot stops answering, then answers again |
+| `stall` / `unstall` | the data stream freezes, then runs again |
+| `refuse on` / `refuse off` | the robot refuses teleoperation mode |
+| `move <ip>` | the robot answers from another address of this PC (add one first with `sudo ip addr add`) |
+| `status` | shows what the stand-in sees |
+| `quit` | stops it |
+
+The stand-in also follows a headset that keeps its session id and word but comes from a new
+address, so the control page stays unlocked.
+
 ## How a session goes
 
 ```mermaid

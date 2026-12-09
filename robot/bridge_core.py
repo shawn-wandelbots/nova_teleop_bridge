@@ -50,7 +50,7 @@ class BridgeCore:
 
     def __init__(self, config: dict, limits: Optional[Limits] = None, sender_ip: Optional[str] = None,
                  wall_clock_ns=time.time_ns, log=None, robot_frame: bool = False, freeze_arm: str = "none",
-                 arms_only_mode: bool = False):
+                 arms_only_mode: bool = False, hold_head: bool = False):
         if freeze_arm not in ("none", "left", "right"):
             raise ValueError("freeze_arm must be none, left or right")
         # A frozen arm's grip is passed on as released, whatever the operator does.  This only
@@ -100,6 +100,12 @@ class BridgeCore:
         if self.arms_only is not None:
             self.origin_mode = "arms"
         self._head_ref_q = (0.0, 0.0, 0.0, 1.0)
+        # Head held still ("set position" in the headset): the head pose passed on is the one
+        # taken at the reference (stream start, X+Y+A+B), not the live one.  The robot is also
+        # told to hold its head (SetHeadControlMode); this covers the case where it keeps
+        # following the head input anyway.  Body tracking's own head joint is not changed.
+        self.hold_head = bool(hold_head)
+        self._held_head = None
         self._origin: Optional[Tuple[float, float, float]] = None
         self._yaw_q = (0.0, 0.0, 0.0, 1.0)       # rotation that turns the operator's heading to +x
         self._combo_was_down = False
@@ -286,6 +292,10 @@ class BridgeCore:
                 p, q = q_rotate(yaw_q, p), q_mul(yaw_q, q)
             return p, q
 
+        if self.hold_head and (self._held_head is None or reanchored or stale_stream):
+            self._held_head = tf(f.head)
+        head_pose = self._held_head if self.hold_head else None
+
         body_joints: List[a3_proto.Joint] = []
         positions: List[Tuple[float, float, float]] = []
         if f.body is not None:
@@ -294,7 +304,7 @@ class BridgeCore:
                 positions.append(p)
                 body_joints.append(a3_proto.Joint(code=code, pos=p, quat=q))
         if self.arms_only is not None:
-            lp, rp, (_, hq) = tf(f.left_pose)[0], tf(f.right_pose)[0], tf(f.head)
+            lp, rp, (_, hq) = tf(f.left_pose)[0], tf(f.right_pose)[0], head_pose or tf(f.head)
             turn = arms_only.head_turn_since(hq, self._head_ref_q)
             for code, (p, q) in enumerate(self.arms_only.joints(lp, rp, turn)):
                 positions.append(p)
@@ -374,8 +384,8 @@ class BridgeCore:
                     axis_click=c.axis_click, axis_x=c.axis_x, axis_y=c.axis_y, index_trig=c.index_trig,
                     hand_trig=grip, key_one=c.key_one, key_two=c.key_two, pos=p, quat=q))
             devices.sort(key=lambda d: d.device_type)
-            p, q = tf(f.head)
-            if self.origin_mode == "body":
+            p, q = head_pose or tf(f.head)
+            if self.origin_mode == "body" and head_pose is None:
                 p = body_pos[15]
             devices.append(a3_proto.DeviceInput(device_type=a3_proto.DEVICE_HEAD, pos=p, quat=q))
             # The robot drops a datagram whose timestamp it has already seen: keep it rising.

@@ -196,6 +196,10 @@ class Service:
         self._tilt_dirty = False
         self._headset_arms_only = None
         self._head_tried = 0.0
+        self._head_retries = 0                  # head mode calls in a row that did not stick
+        self._head_reported = None              # last head mode the robot reported (logged on change)
+        self.head_ok = None                     # None: not known; else the robot reports the chosen mode
+        self.page_unlocked = False
         self.home = {"t": 0.0, "result": "", "counter": None}
         self.server_health = {"t": 0.0, "ok": None, "detail": ""}
         threading.Thread(target=self._poll_loop, daemon=True).start()
@@ -204,12 +208,14 @@ class Service:
     def open_page(self, word):
         with self.lock:
             self.word, self.token = word, secrets.token_urlsafe(24)
+            self.page_unlocked = False
             self.last_interaction = time.time()
             self.bad_tries, self.locked_until = 0, 0.0
 
     def close_page(self):
         with self.lock:
             self.word = self.token = None
+            self.page_unlocked = False
 
     def touch(self):
         self.last_interaction = time.time()
@@ -238,6 +244,25 @@ class Service:
             except RuntimeError as e:
                 log("could not leave teleoperation mode: %s" % e)
 
+    def headset_state(self):
+        """State bits for the headset (NTC1 kind 5): what the operator cannot see from the headset."""
+        with self.lock:
+            robot, ta = dict(self.cache["robot"]), dict(self.ta)
+            bits = sess.STATE_UNLOCKED if self.page_unlocked else 0
+        if robot.get("state") == TELEOP_STATE:
+            bits |= sess.STATE_TELEOP
+        if self.bridge_running() and self.bridge_mode == "live":
+            bits |= sess.STATE_LIVE
+        if self.stream_active():
+            bits |= sess.STATE_FRAMES
+        if "mocap_calibrated" in ta:
+            bits |= sess.STATE_CALIB_KNOWN | (sess.STATE_CALIBRATED if ta["mocap_calibrated"] else 0)
+        if "incremental_mode_active" in ta:
+            bits |= sess.STATE_INCR_KNOWN | (sess.STATE_INCREMENTAL if ta["incremental_mode_active"] else 0)
+        if self.head_ok is not None and ta:
+            bits |= sess.STATE_HEAD_KNOWN | (sess.STATE_HEAD_OK if self.head_ok else 0)
+        return bits
+
     def idle_seconds(self):
         return time.time() - self.last_interaction
 
@@ -257,6 +282,7 @@ class Service:
                 raise PermissionError("that is not the word shown in the headset")
             self.bad_tries = 0
             self.last_interaction = now
+            self.page_unlocked = True
             return self.token
 
     def authorised(self, cookie_header):
@@ -338,9 +364,22 @@ class Service:
         # the head mode chosen in the headset is applied whenever the robot reports another one
         want = HEAD_MODES.get(self.head_wanted)
         locked = self.head_wanted == sess.HEAD_LOCKED
-        if want and ta and (ta.get("head_control_mode") != want or (locked and self._tilt_dirty)) \
-                and now - self._head_tried > 4.0:
+        reported = ta.get("head_control_mode") if ta else None
+        if ta and reported != self._head_reported:
+            self._head_reported = reported
+            log("robot reports head control: %s" % reported)
+        same = reported is not None and (reported == want or "TA_HEAD_CONTROL_MODE_%s" % reported == want)
+        self.head_ok = same if (want and reported is not None) else None
+        if not want or not ta or (same and not (locked and self._tilt_dirty)):
+            self._head_retries = 0
+        # Every 4 s at first; when the robot keeps reporting another mode, only every 30 s after 3 tries.
+        wait = 4.0 if self._head_retries < 3 else 30.0
+        if want and ta and (not same or (locked and self._tilt_dirty)) and now - self._head_tried > wait:
             self._head_tried = now
+            self._head_retries += 1
+            if self._head_retries == 4:
+                log("head control: the robot keeps reporting %s instead of %s; trying again every 30 s"
+                    % (reported, want))
             pitch = math.radians(self.head_tilt_deg) if locked else 0.0
             self.head_note = self._ta_call("SetHeadControlMode", {"mode": want, "yaw_rad": 0.0, "pitch_rad": pitch})
             if not self.head_note:
@@ -372,7 +411,7 @@ class Service:
 
     def set_head_wanted(self, mode):
         if mode != sess.HEAD_UNSET and mode != self.head_wanted:
-            self.head_wanted, self._head_tried = mode, 0.0
+            self.head_wanted, self._head_tried, self._head_retries = mode, 0.0, 0
             log("headset asks for head control: %s" % HEAD_MODES.get(mode))
 
     def set_options(self, tilt_deg, arms_only, session=None):
@@ -383,7 +422,7 @@ class Service:
         second.  It is never switched while the link is live: the running bridge would not
         follow, and the arms must not change source mid-motion.  It is then taken up later."""
         if tilt_deg != self.head_tilt_deg:
-            self.head_tilt_deg, self._head_tried, self._tilt_dirty = tilt_deg, 0.0, True
+            self.head_tilt_deg, self._head_tried, self._tilt_dirty, self._head_retries = tilt_deg, 0.0, True, 0
             log("headset asks for head tilt %d deg" % tilt_deg)
         choice = (session, bool(arms_only))
         if choice == self._headset_arms_only:
@@ -535,6 +574,8 @@ class Service:
                         "--robot-input-port", str(self.a.robot_input_port)]
             if self.settings["teleop"]["body"] == "arms_only":
                 cmd += ["--arms-only"]
+            if self.head_wanted == sess.HEAD_LOCKED:
+                cmd += ["--hold-head"]          # taken up when the bridge (re)starts, e.g. at Go live
             if mode == "live" and self.settings["teleop"]["freeze_arm"] != "none":
                 cmd += ["--freeze-arm", self.settings["teleop"]["freeze_arm"]]
             cmd += self.a.bridge_arg
@@ -861,6 +902,7 @@ class Gate:
                 except (BlockingIOError, InterruptedError):
                     break
                 self._on_datagram(data, addr[0], now)
+                self._answer_hello(data, addr)
         active = self.svc.stream_active()
         if self.httpd is not None:
             if active:
@@ -876,6 +918,21 @@ class Gate:
             threading.Thread(target=self.httpd.serve_forever, daemon=True).start()
             self.svc.touch()
             log("page OPEN again on port %d (headset is streaming again)" % self.web_port)
+
+    def _answer_hello(self, data, addr):
+        """A hello from the connected headset gets one state datagram back (NTC1 kind 5)."""
+        if self.peer is None or addr[0] != self.peer[0]:
+            return
+        try:
+            kind, sid, word, _ = sess.unpack_ex(data)
+        except ValueError:
+            return
+        if kind != sess.HELLO or sid != self.peer[1] or word != self.svc.word:
+            return
+        try:
+            self.udp.sendto(sess.pack_state(sid, word, self.svc.headset_state()), addr)
+        except (OSError, ValueError) as e:
+            log("state to the headset not sent: %s" % e)
 
     def run(self):
         while not self._stop:

@@ -176,6 +176,9 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--discovery-port", type=int, default=discovery.DEFAULT_DISCOVERY_PORT,
                     help="UDP port of the discovery responder (default %(default)s)")
     ap.add_argument("--allow-no-body", action="store_true", help="accept frames without body tracking")
+    ap.add_argument("--hold-head", action="store_true",
+                    help="pass on the head pose taken at the reference (stream start, X+Y+A+B) instead of the "
+                         "live one: the robot head stays still (headset setting 'set position')")
     ap.add_argument("--arms-only", action="store_true",
                     help="no body trackers: use head and controllers only and send a fixed standing "
                          "skeleton for the rest of the body (for the robot's incremental mode)")
@@ -208,7 +211,7 @@ def main(argv=None) -> int:
                     allow_synthetic=(not live) or a.allow_synthetic)
     cfg = load_config(a.config)
     core = BridgeCore(cfg, limits, sender_ip=a.sender_ip, log=log, robot_frame=True, freeze_arm=a.freeze_arm,
-                      arms_only_mode=a.arms_only)
+                      arms_only_mode=a.arms_only, hold_head=a.hold_head)
 
     stop = {"flag": False, "sig": None}
 

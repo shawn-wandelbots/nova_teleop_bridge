@@ -21,6 +21,8 @@ Failures can be acted out while it runs. Type a command and press Enter:
     stall             the data stream is frozen (the control page shows it as stalled)
     unstall           ... and runs again
     refuse on|off     the robot refuses to enter teleoperation mode
+    x on|off          the robot reports one-arm-per-grip ("incremental") mode on or off
+    head on|off       on: the head mode chosen in the headset sticks; off: the robot keeps following
     move <ip>         the robot answers from another address of this PC (add one first, e.g.
                       "sudo ip addr add 192.168.x.y/24 dev <nic>"); the control page moves too
     status            what the stand-in sees now
@@ -188,7 +190,7 @@ class DevDiscovery(threading.Thread):
 
 
 def console(dev, svc, gate, stop):
-    help_text = "commands: vanish appear stall unstall refuse on|off move <ip> status quit"
+    help_text = "commands: vanish appear stall unstall refuse on|off x on|off head on|off move <ip> status quit"
     print(help_text, flush=True)
     for line in sys.stdin:
         parts = line.split()
@@ -210,14 +212,23 @@ def console(dev, svc, gate, stop):
         elif cmd == "refuse" and len(parts) == 2:
             FakeRobot.refuse = parts[1].lower() == "on"
             log("the robot %s teleoperation mode" % ("refuses" if FakeRobot.refuse else "accepts"))
+        elif cmd == "x" and len(parts) == 2:
+            FakeRobot.incremental = parts[1].lower() == "on"
+            log("one arm per grip (incremental mode): %s" % ("on" if FakeRobot.incremental else "off"))
+        elif cmd == "head" and len(parts) == 2:
+            FakeRobot.head_follows_calls = parts[1].lower() == "on"
+            if not FakeRobot.head_follows_calls:
+                FakeRobot.head_mode = "TA_HEAD_CONTROL_MODE_MOCAP_RETARGET"
+            log("head mode %s" % ("sticks" if FakeRobot.head_follows_calls else "does not stick"))
         elif cmd == "move" and len(parts) == 2:
             with dev.lock:
                 dev.new_ip = parts[1]
         elif cmd == "status":
             log("address %s | page %s | word %s | bridge %s | robot state %s | vanished %s | stalled %s | refuse %s"
-                " | head tilt %d deg | body %s" % (
+                " | head tilt %d deg | body %s | incremental %s | head mode %s | to headset %s" % (
                     dev.ip, "open" if gate.page_open() else "closed", svc.word, svc.bridge_mode, FakeRobot.state,
-                    dev.vanished, dev.stalled, FakeRobot.refuse, svc.head_tilt_deg, svc.settings["teleop"]["body"]))
+                    dev.vanished, dev.stalled, FakeRobot.refuse, svc.head_tilt_deg, svc.settings["teleop"]["body"],
+                    FakeRobot.incremental, FakeRobot.head_mode, bin(svc.headset_state())))
         elif cmd in ("quit", "exit"):
             stop()
             return

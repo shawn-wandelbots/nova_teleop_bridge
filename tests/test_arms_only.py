@@ -170,6 +170,40 @@ class TestBridgeArmsOnly(unittest.TestCase):
         self.send(h, *self.poses(0.6), xyab=True, grip=1.0)        # not while holding the grips
         self.assertEqual(h.core.stats["reanchors"], 2)
 
+    def _turn_head_only(self, hold):
+        h = self.harness()
+        h.core.hold_head = hold
+        self.prepare(h)
+        head, left, right = self.poses()
+        outs = [pb.decode_robot_frame(self.send(h, head, left, right).robot_frame)]
+        for i in range(1, 8):                                      # the operator looks around, hands still
+            q = q_from_axis_angle(self.up, 0.05 * i)
+            out = self.send(h, head[:3] + q, left, right)
+            self.assertIsNotNone(out, h.core.last_reason)
+            outs.append(pb.decode_robot_frame(out.robot_frame))
+        heads = [next(d.quat for d in f.devices if d.device_type == pb.DEVICE_HEAD) for f in outs]
+        joints = [f.body[15].quat for f in outs]
+        return h, heads, joints
+
+    def test_hold_head_passes_on_the_reference_head_pose(self):
+        h, heads, joints = self._turn_head_only(hold=True)
+        for q in heads[1:]:
+            self.assertLess(max(abs(a - b) for a, b in zip(q, heads[0])), 1e-3)
+        for q in joints[1:]:
+            self.assertLess(max(abs(a - b) for a, b in zip(q, joints[0])), 1e-3)
+        # X+Y+A+B takes a new reference: the head is held at the new pose from then on
+        head, left, right = self.poses()
+        q = q_from_axis_angle(self.up, 0.4)
+        self.send(h, head[:3] + q, left, right, xyab=True)
+        f = pb.decode_robot_frame(self.send(h, head[:3] + q, left, right).robot_frame)
+        self.assertEqual(h.core.stats["reanchors"], 2)
+        self.assertIsNotNone(f)
+
+    def test_without_hold_head_the_head_follows(self):
+        _, heads, joints = self._turn_head_only(hold=False)
+        self.assertGreater(max(abs(a - b) for a, b in zip(heads[-1], heads[0])), 0.05)
+        self.assertGreater(max(abs(a - b) for a, b in zip(joints[-1], joints[0])), 0.05)
+
     def test_missing_controller_is_refused(self):
         from teleop_common import wire
         h = self.harness()

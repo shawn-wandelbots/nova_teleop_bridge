@@ -21,6 +21,9 @@ class FakeRobot(BaseHTTPRequestHandler):
     refuse = False
     calls = []
     posts = []                                            # (path, request body)
+    incremental = False                                   # "incremental mode" (one arm per grip)
+    head_mode = "TA_HEAD_CONTROL_MODE_MOCAP_RETARGET"     # what the robot reports
+    head_follows_calls = False                            # True: SetHeadControlMode sticks
 
     def log_message(self, *a):
         pass
@@ -29,13 +32,16 @@ class FakeRobot(BaseHTTPRequestHandler):
         sent = self.rfile.read(int(self.headers.get("Content-Length") or 0))
         cls = FakeRobot
         cls.calls.append(self.path)
+        if self.path.endswith("/SetHeadControlMode") and cls.head_follows_calls:
+            cls.head_mode = json.loads(sent.decode() or "{}").get("mode", cls.head_mode)
         try:
             cls.posts.append((self.path, json.loads(sent.decode() or "{}")))
         except ValueError:
             cls.posts.append((self.path, None))
         body = {"header": {"code": "0", "msg": ""}}
         if self.path.endswith("/GetServiceStatus"):
-            body.update(mocap_calibrated=True, head_control_mode="TA_HEAD_CONTROL_MODE_MOCAP_RETARGET")
+            body.update(mocap_calibrated=True, head_control_mode=cls.head_mode,
+                        incremental_mode_active=cls.incremental)
         if self.path.endswith("/GetSystemState"):
             body.update(cur_state=cls.state, cur_status="SystemStatus_IN_READY")
         elif self.path.endswith("/StartRemoteMotionStream"):
@@ -421,6 +427,30 @@ class TestService(unittest.TestCase):
         self.udp.sendto(wrong, ("127.0.0.1", self.gate.session_port))
         time.sleep(0.3)
         self.assertEqual(len([c for c in FakeRobot.posts if c[0].endswith("EnterCustomHome")]), 1)
+
+    def test_hello_is_answered_with_the_robot_state(self):
+        self.connect("STAT")
+        self.udp.settimeout(0.3)
+        try:
+            while True:                                     # drop answers to earlier hellos
+                self.udp.recvfrom(64)
+        except OSError:
+            pass
+        self.udp.settimeout(3.0)
+        self.say(session.HELLO, "STAT")
+        data, addr = self.udp.recvfrom(64)
+        sid, word, bits = session.unpack_state(data)
+        self.assertEqual((sid, word, addr[1]), (self.sid, "STAT", self.gate.session_port))
+        self.assertFalse(bits & session.STATE_UNLOCKED)
+        self.svc.unlock("STAT")
+        self.say(session.HELLO, "STAT")
+        bits = session.unpack_state(self.udp.recvfrom(64)[0])[2]
+        self.assertTrue(bits & session.STATE_UNLOCKED)
+        self.say(session.HELLO, "NOPE")                     # not this session's word: no answer
+        self.udp.settimeout(0.5)
+        with self.assertRaises(OSError):
+            self.udp.recvfrom(64)
+        self.udp.settimeout(None)
 
     def test_goodbye_ends_the_episode(self):
         self.recording_settings(True)

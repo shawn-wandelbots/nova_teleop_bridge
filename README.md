@@ -60,6 +60,8 @@ control page and the real data port; only the robot itself is a stand-in. It can
 robot: all robot addresses are fixed to this PC.
 
 Put the headset and the PC on the same Wi-Fi, open the app, pick "DEV" in the list and start.
+If DEV does not show up, the Wi-Fi drops the search broadcast (office networks often do): use
+**Add robot** in the app with this PC's address.
 The app shows "DEV: no robot connected". Type a command in the terminal to act out a problem:
 
 | Command | What happens |
@@ -67,6 +69,8 @@ The app shows "DEV: no robot connected". Type a command in the terminal to act o
 | `vanish` / `appear` | the robot stops answering, then answers again |
 | `stall` / `unstall` | the data stream freezes, then runs again |
 | `refuse on` / `refuse off` | the robot refuses teleoperation mode |
+| `x on` / `x off` | one arm per grip (incremental mode) on or off, as after pressing X |
+| `head on` / `head off` | the robot takes the head mode the headset asks for, or keeps reporting its old one |
 | `move <ip>` | the robot answers from another address of this PC (add one first with `sudo ip addr add`) |
 | `status` | shows what the stand-in sees |
 | `quit` | stops it |
@@ -332,8 +336,11 @@ Arm, waist and neck values are in radians; the hand values are the hand motors' 
 
 | Option | Where | What it does |
 |---|---|---|
-| Robot head | Headset app, setup screen | Follows the operator's head, follows the hands, or stays locked straight ahead. Uses the robot's own head control modes |
+| Robot head | Headset app, setup screen | Follows the operator's head, follows the hands, or stays locked straight ahead. Uses the robot's own head control modes. If the robot keeps reporting another mode, the service tries again 3 times, 4 s apart, then every 30 s, and logs what the robot reports |
 | Head tilt, no sensors | Headset app, setup screen | In "Set position" the head is held at the chosen tilt (the robot gets it as the head pitch). "No sensors" switches Arms only on. Both go to the robot in a separate small message (NTC1 kind 4) that older robot code ignores |
+| Head held still | Automatic in "Set position" | The bridge passes on the head pose taken at calibration (X + Y + A + B) instead of the live one, so the robot's head does not follow the operator. Takes effect at Go live (`--hold-head`) |
+| Tilt during teleop | Headset, **Robot head** panel, Up / Down | 5° per press. Sent at once in the same message as above; the page stays unlocked |
+| Robot state in the headset | Automatic | The service answers each hello with a small state message (NTC1 kind 5): page unlocked, teleoperation mode, live, frames arriving, calibrated, one arm per grip, head mode taken. The headset's Session panel shows the next step from it |
 | Return to start | Left controller: hold the menu button for one second | Asks the robot's teleop program to move back to its home pose |
 | Keep one arm still | Control page, Settings | The bridge passes that arm's grip on as released, so the robot does not move it. The finger trigger still works |
 
